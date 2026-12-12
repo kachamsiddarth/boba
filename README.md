@@ -100,12 +100,4 @@ notices; see upstream LICENSE) for strict YAML decoding. Cobra brings pflag
 `v1.0.9` and mousetrap `v1.1.0` indirectly. No other runtime libraries are
 introduced. Versions were verified with `go list -m` before adoption.
 
-## Next: Phase 1
 
-Define provider-neutral message/request/response types and a small provider
-interface. Implement one OpenAI-compatible HTTP adapter with configured endpoint,
-model, and API-key environment-variable name. Add request deadlines,
-cancellation, normalized errors, and tests using a fake provider and `httptest`.
-Verify an actual configured provider response, actionable missing-credential
-errors, and absence of secrets in logs before marking Phase 1 complete.
-Do not add the agent/tool loop until Phase 2.
