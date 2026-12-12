@@ -1,0 +1,74 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLoad(t *testing.T) {
+	for _, tt := range []struct {
+		name, yaml, env, flag, want string
+		wantErr                     bool
+	}{
+		{name: "defaults", want: "info"},
+		{name: "empty", yaml: "# empty", want: "info"},
+		{name: "file", yaml: "logging:\n  level: warn\n", want: "warn"},
+		{name: "environment", yaml: "logging:\n  level: warn\n", env: "ERROR", want: "error"},
+		{name: "flag", env: "warn", flag: "debug", want: "debug"},
+		{name: "all sources", yaml: "logging:\n  level: warn\n", env: "error", flag: "info", want: "info"},
+		{name: "unknown key", yaml: "api_key: secret-sentinel", wantErr: true},
+		{name: "unknown nested key", yaml: "logging:\n  token: secret-sentinel", wantErr: true},
+		{name: "malformed", yaml: "logging: [secret-sentinel", wantErr: true},
+		{name: "wrong type", yaml: "logging: secret-sentinel", wantErr: true},
+		{name: "duplicate key", yaml: "logging: {}\nlogging: {}", wantErr: true},
+		{name: "multiple documents", yaml: "logging: {}\n---\nlogging: {}", wantErr: true},
+		{name: "invalid file level", yaml: "logging:\n  level: secret-sentinel", wantErr: true},
+		{name: "invalid environment", env: "secret-sentinel", wantErr: true},
+		{name: "invalid flag", flag: "secret-sentinel", wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var path string
+			if tt.yaml != "" {
+				path = filepath.Join(t.TempDir(), "boba.yaml")
+				if err := os.WriteFile(path, []byte(tt.yaml), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg, err := Load(path, func(key string) string {
+				if key != "BOBA_LOG_LEVEL" {
+					t.Fatalf("unexpected environment lookup: %s", key)
+				}
+				return tt.env
+			}, tt.flag)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("error = %v; want error %v", err, tt.wantErr)
+			}
+			if err != nil {
+				if strings.Contains(err.Error(), "secret-sentinel") {
+					t.Fatalf("configuration value leaked: %v", err)
+				}
+				return
+			}
+			if cfg.Logging.Level != tt.want {
+				t.Fatalf("level = %q; want %q", cfg.Logging.Level, tt.want)
+			}
+		})
+	}
+}
+
+func TestMissingFile(t *testing.T) {
+	_, err := Load(filepath.Join(t.TempDir(), "missing.yaml"), nil, "")
+	if err == nil || !strings.Contains(err.Error(), "open configuration") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestDefaultsAreIndependent(t *testing.T) {
+	cfg := Default()
+	cfg.Logging.Level = "debug"
+	if Default().Logging.Level != "info" {
+		t.Fatal("default config was mutated")
+	}
+}

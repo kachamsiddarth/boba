@@ -1,0 +1,47 @@
+package main
+
+import (
+	"fmt"
+	"io"
+
+	"boba/internal/app"
+	"boba/internal/config"
+
+	"github.com/spf13/cobra"
+)
+
+func newRootCommand(out, errOut io.Writer, getenv func(string) string) *cobra.Command {
+	var configPath, logLevel string
+	root := &cobra.Command{
+		Use:               "boba",
+		Short:             "Your LLM. Your Tools. Your Runtime.",
+		Long:              "Boba is a Go-powered AI agent runtime and developer-agent platform.\nPhase 0 provides the CLI foundation; use version to inspect this build.",
+		Args:              cobra.NoArgs,
+		SilenceErrors:     true,
+		SilenceUsage:      true,
+		RunE:              func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
+		CompletionOptions: cobra.CompletionOptions{DisableDefaultCmd: true},
+	}
+	root.SetOut(out)
+	root.SetErr(errOut)
+	root.PersistentFlags().StringVar(&configPath, "config", "", "Read configuration from an explicit YAML file")
+	root.PersistentFlags().StringVar(&logLevel, "log-level", "", "Log level: debug, info, warn, error (overrides BOBA_LOG_LEVEL)")
+	root.AddCommand(&cobra.Command{
+		Use:   "version",
+		Short: "Print the Boba version",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.Load(configPath, getenv, logLevel)
+			if err != nil {
+				return err
+			}
+			application, err := app.New(cfg, cmd.ErrOrStderr())
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), "boba", application.Version(cmd.Context()))
+			return err
+		},
+	})
+	return root
+}

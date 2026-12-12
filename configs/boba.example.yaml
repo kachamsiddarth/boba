@@ -1,0 +1,3 @@
+# Phase 0 supports logging only. Keep credentials out of configuration files.
+logging:
+  level: info

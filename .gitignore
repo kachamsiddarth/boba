@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+.boba/
+dist/
+coverage.out
+/boba
+/boba.exe
+boba-docs/
