@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"boba/internal/llm"
+	"boba/internal/permissions"
 )
 
 const schema = `{"type":"object","required":["items"],"additionalProperties":false,"properties":{"items":{"type":"array","items":{"$ref":"#/$defs/item"}}},"$defs":{"item":{"type":"object","required":["count"],"additionalProperties":false,"properties":{"count":{"type":"integer"}}}}}`
@@ -76,7 +77,11 @@ func makeExecutor(t *testing.T, timeout time.Duration, run func(context.Context,
 	if err := r.Register(&fakeTool{name: "fake", raw: json.RawMessage(schema), run: run}); err != nil {
 		t.Fatal(err)
 	}
-	e, err := NewExecutor(r, slog.New(slog.NewTextHandler(io.Discard, nil)), timeout)
+	policy, err := permissions.NewPolicy(permissions.Config{Tools: map[string]permissions.Decision{"fake": permissions.Allow}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := NewExecutor(r, slog.New(slog.NewTextHandler(io.Discard, nil)), timeout, Authorization{Policy: policy})
 	if err != nil {
 		t.Fatal(err)
 	}

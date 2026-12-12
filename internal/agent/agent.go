@@ -125,7 +125,7 @@ func recoverableMessage(err error) string {
 	if errors.Is(err, tools.ErrInfrastructure) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return ""
 	}
-	for _, category := range []error{tools.ErrUnknownTool, tools.ErrInvalidArguments, tools.ErrToolFailed, tools.ErrToolTimeout, tools.ErrResultTooLarge} {
+	for _, category := range []error{tools.ErrUnknownTool, tools.ErrInvalidArguments, tools.ErrToolFailed, tools.ErrToolTimeout, tools.ErrResultTooLarge, tools.ErrPermissionDenied, tools.ErrApprovalRejected, tools.ErrApprovalUnavailable} {
 		if errors.Is(err, category) {
 			return "Tool error: " + category.Error()
 		}

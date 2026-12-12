@@ -11,13 +11,15 @@ import (
 	"strings"
 	"time"
 
+	"boba/internal/permissions"
 	"go.yaml.in/yaml/v3"
 )
 
 type Config struct {
-	Logging   Logging   `yaml:"logging"`
-	LLM       *LLM      `yaml:"llm,omitempty"`
-	Workspace Workspace `yaml:"workspace,omitempty"`
+	Logging     Logging             `yaml:"logging"`
+	LLM         *LLM                `yaml:"llm,omitempty"`
+	Workspace   Workspace           `yaml:"workspace,omitempty"`
+	Permissions *permissions.Config `yaml:"-"`
 }
 
 // Workspace controls explicit access to local project data.
@@ -124,13 +126,23 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 		defer file.Close()
 		decoder := yaml.NewDecoder(file)
 		decoder.KnownFields(true)
-		if err := decoder.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+		// Keep a node to distinguish an absent section from an explicit null.
+		wire := struct {
+			Config      `yaml:",inline"`
+			Permissions yaml.Node `yaml:"permissions"`
+		}{Config: cfg}
+		if err := decoder.Decode(&wire); err != nil && !errors.Is(err, io.EOF) {
 			// YAML errors can quote values. Keep file contents out of diagnostics.
 			return Config{}, fmt.Errorf("invalid configuration: check YAML syntax, field names, and value types")
 		}
 		var extra any
 		if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
 			return Config{}, fmt.Errorf("invalid configuration: expected a single YAML document")
+		}
+		cfg = wire.Config
+		cfg.Permissions, err = loadPermissions(wire.Permissions)
+		if err != nil {
+			return Config{}, err
 		}
 	}
 	if getenv != nil {
@@ -162,6 +174,11 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 }
 
 func (c Config) Validate() error {
+	if c.Permissions != nil {
+		if err := c.Permissions.Validate(); err != nil {
+			return err
+		}
+	}
 	switch strings.ToLower(c.Logging.Level) {
 	case "debug", "info", "warn", "error":
 		if strings.TrimSpace(c.Workspace.Root) == "" && (c.Workspace.Root != "" || c.Workspace.Filesystem.Enabled || c.Workspace.Git.Enabled) {

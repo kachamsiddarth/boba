@@ -17,3 +17,13 @@ workspace:
     enabled: true
   git:
     enabled: true
+
+# Optional. Omitting the entire section allows the existing read-only tools
+# when their categories are enabled. An explicit section starts from deny.
+permissions:
+  default: deny
+  tools:
+    calculator: require_approval
+    read_file: allow
+    git_status: allow
+    git_diff: allow

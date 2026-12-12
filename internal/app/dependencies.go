@@ -13,6 +13,7 @@ import (
 	"boba/internal/config"
 	"boba/internal/llm"
 	"boba/internal/llm/adapters/openai_compatible"
+	"boba/internal/permissions"
 	"boba/internal/tools"
 	"boba/internal/tools/calculator"
 	"boba/internal/tools/filesystem"
@@ -27,12 +28,31 @@ type Application struct {
 	logger    *slog.Logger
 	workspace config.Workspace
 	root      *workspace.Root
+	policy    *permissions.Policy
 }
 
 // New is the composition point for application dependencies. It does not change
 // the process-wide default logger or create files.
 func New(cfg config.Config, logOutput io.Writer) (*Application, error) {
 	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	rules := permissions.Config{Tools: map[string]permissions.Decision{
+		"calculator":     permissions.Allow,
+		"list_directory": permissions.Allow,
+		"read_file":      permissions.Allow,
+		"search_files":   permissions.Allow,
+		"file_info":      permissions.Allow,
+		"git_status":     permissions.Allow,
+		"git_log":        permissions.Allow,
+		"git_diff":       permissions.Allow,
+		"git_branches":   permissions.Allow,
+	}}
+	if cfg.Permissions != nil {
+		rules = *cfg.Permissions
+	}
+	policy, err := permissions.NewPolicy(rules)
+	if err != nil {
 		return nil, err
 	}
 	path, err := cfg.Workspace.ResolveRoot()
@@ -54,7 +74,7 @@ func New(cfg config.Config, logOutput io.Writer) (*Application, error) {
 		return nil, fmt.Errorf("invalid logging level")
 	}
 	logger := slog.New(slog.NewJSONHandler(logOutput, &slog.HandlerOptions{Level: level}))
-	return &Application{logger: logger, workspace: cfg.Workspace, root: root}, nil
+	return &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: policy}, nil
 }
 
 func (a *Application) Version(ctx context.Context) string {
@@ -64,7 +84,7 @@ func (a *Application) Version(ctx context.Context) string {
 
 // BuildRunService is the only composition point for concrete provider adapters.
 // Version/help never call this method and therefore never read API credentials.
-func (a *Application) BuildRunService(cfg *config.LLM, getenv func(string) string, httpClient *http.Client) (*RunService, error) {
+func (a *Application) BuildRunService(cfg *config.LLM, getenv func(string) string, httpClient *http.Client, approval permissions.ApprovalHandler) (*RunService, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -85,10 +105,10 @@ func (a *Application) BuildRunService(cfg *config.LLM, getenv func(string) strin
 	if err != nil {
 		return nil, err
 	}
-	return a.newWorkspaceRunService(provider, cfg.Model)
+	return a.newWorkspaceRunService(provider, cfg.Model, approval)
 }
 
-func (a *Application) newWorkspaceRunService(provider llm.Provider, model string) (*RunService, error) {
+func (a *Application) newWorkspaceRunService(provider llm.Provider, model string, approval permissions.ApprovalHandler) (*RunService, error) {
 	registry := tools.NewRegistry()
 	builtins := []tools.Tool{calculator.Tool{}}
 	if a.workspace.Filesystem.Enabled {
@@ -106,5 +126,7 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 			return nil, fmt.Errorf("register %s: %w", tool.Name(), err)
 		}
 	}
-	return newRunService(provider, model, a.logger, registry)
+	return newRunService(provider, model, a.logger, registry, tools.Authorization{
+		Policy: a.policy, Approval: approval, Preview: a.previewApproval,
+	})
 }

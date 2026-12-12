@@ -1,16 +1,16 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
+	"strings"
 	"time"
 
 	"boba/internal/llm"
+	"boba/internal/permissions"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -41,33 +41,36 @@ var (
 
 // Executor mediates all calls to registered tool implementations.
 type Executor struct {
-	registry *Registry
-	logger   *slog.Logger
-	timeout  time.Duration
+	registry      *Registry
+	logger        *slog.Logger
+	timeout       time.Duration
+	authorization Authorization
 }
 
 // NewExecutor assembles a validated executor.
-func NewExecutor(registry *Registry, logger *slog.Logger, timeout time.Duration) (*Executor, error) {
-	if registry == nil || logger == nil || timeout <= 0 {
+func NewExecutor(registry *Registry, logger *slog.Logger, timeout time.Duration, authorization Authorization) (*Executor, error) {
+	if registry == nil || logger == nil || timeout <= 0 || authorization.Policy == nil {
 		return nil, ErrInfrastructure
 	}
-	return &Executor{registry: registry, logger: logger, timeout: timeout}, nil
+	return &Executor{registry: registry, logger: logger, timeout: timeout, authorization: authorization}, nil
 }
 
 // Execute validates one call and invokes its registered implementation at most once.
 // It returns only safe errors and drops oversized results in full.
 func (e *Executor) Execute(ctx context.Context, call llm.ToolCall) (result string, err error) {
-	if e == nil || e.registry == nil || e.logger == nil || e.timeout <= 0 {
+	if e == nil || e.registry == nil || e.logger == nil || e.timeout <= 0 || e.authorization.Policy == nil {
 		return "", ErrInfrastructure
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if !toolName.MatchString(call.Name) {
+	if !permissions.ValidToolName(call.Name) {
+		e.audit(ctx, "", permissions.Deny, "unknown_tool")
 		return "", ErrUnknownTool
 	}
 	entry, ok := e.registry.lookup(call.Name)
 	if !ok {
+		e.audit(ctx, "", permissions.Deny, "unknown_tool")
 		return "", ErrUnknownTool
 	}
 	start := time.Now()
@@ -80,10 +83,12 @@ func (e *Executor) Execute(ctx context.Context, call llm.ToolCall) (result strin
 	if len(call.Arguments) > MaxArgumentBytes {
 		return "", fmt.Errorf("%w: input exceeds 64 KiB", ErrInvalidArguments)
 	}
-	if !json.Valid(call.Arguments) {
+	// Freeze the input once. Neither the preview nor the handler can mutate it.
+	snapshot := string(call.Arguments)
+	if !json.Valid([]byte(snapshot)) {
 		return "", fmt.Errorf("%w: expected valid JSON", ErrInvalidArguments)
 	}
-	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(call.Arguments))
+	value, err := jsonschema.UnmarshalJSON(strings.NewReader(snapshot))
 	if err != nil {
 		return "", fmt.Errorf("%w: expected valid JSON", ErrInvalidArguments)
 	}
@@ -93,9 +98,15 @@ func (e *Executor) Execute(ctx context.Context, call llm.ToolCall) (result strin
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	if err := e.authorize(ctx, entry.definition.Name, snapshot); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	toolCtx, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
-	result, err = invoke(toolCtx, entry.tool, slices.Clone(call.Arguments))
+	result, err = invoke(toolCtx, entry.tool, json.RawMessage(snapshot))
 	switch {
 	case ctx.Err() != nil:
 		return "", ctx.Err()

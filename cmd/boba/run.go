@@ -36,7 +36,9 @@ func newRunCommand(configPath, logLevel *string, lookup func(string) (string, bo
 			if err != nil {
 				return err
 			}
-			service, err := application.BuildRunService(cfg.LLM, getenv, nil)
+			approval := approvalForTerminal(cmd.InOrStdin(), cmd.ErrOrStderr())
+			defer approval.Close()
+			service, err := application.BuildRunService(cfg.LLM, getenv, nil, approval)
 			if err != nil {
 				return err
 			}

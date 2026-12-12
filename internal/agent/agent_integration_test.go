@@ -13,6 +13,7 @@ import (
 
 	"boba/internal/agent"
 	"boba/internal/llm"
+	"boba/internal/permissions"
 	"boba/internal/tools"
 )
 
@@ -123,7 +124,11 @@ func TestCalculatorAgentIntegration(t *testing.T) {
 			if err := registry.Register(tool); err != nil {
 				t.Fatal(err)
 			}
-			executor, err := tools.NewExecutor(registry, logger, tools.DefaultTimeout)
+			policy, err := permissions.NewPolicy(permissions.Config{Tools: map[string]permissions.Decision{"calculator": permissions.Allow}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			executor, err := tools.NewExecutor(registry, logger, tools.DefaultTimeout, tools.Authorization{Policy: policy})
 			if err != nil {
 				t.Fatal(err)
 			}

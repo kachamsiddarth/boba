@@ -18,6 +18,7 @@ func TestCommands(t *testing.T) {
 		{"root", nil, "Usage:", false},
 		{"help", []string{"--help"}, "version", false},
 		{"version", []string{"version"}, "boba dev\n", false},
+		{"version flag", []string{"--version"}, "boba dev\n", false},
 		{"version help", []string{"version", "--help"}, "Print the Boba version", false},
 		{"unknown command", []string{"tools"}, "", true},
 		{"run missing message", []string{"run"}, "", true},

@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
 
 	"boba/internal/llm"
+	"boba/internal/permissions"
 )
 
 // Tool is a trusted implementation. Execute must honor context cancellation.
@@ -21,8 +21,6 @@ type Tool interface {
 	InputSchema() json.RawMessage
 	Execute(context.Context, json.RawMessage) (string, error)
 }
-
-var toolName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 type registered struct {
 	tool       Tool
@@ -48,7 +46,7 @@ func (r *Registry) Register(tool Tool) error {
 		return errors.New("tool is required")
 	}
 	name, description := tool.Name(), tool.Description()
-	if !toolName.MatchString(name) {
+	if !permissions.ValidToolName(name) {
 		return errors.New("tool name must contain 1–64 letters, digits, underscores, or hyphens")
 	}
 	if strings.TrimSpace(description) == "" || len(description) > 4096 {

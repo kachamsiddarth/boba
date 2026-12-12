@@ -7,6 +7,7 @@ import (
 
 	"boba/internal/agent"
 	"boba/internal/llm"
+	"boba/internal/permissions"
 	"boba/internal/tools"
 )
 
@@ -17,11 +18,15 @@ type RunService struct {
 
 // NewRunService wires the agent and executor to an empty tool registry.
 func NewRunService(provider llm.Provider, model string, logger *slog.Logger) (*RunService, error) {
-	return newRunService(provider, model, logger, tools.NewRegistry())
+	policy, err := permissions.NewPolicy(permissions.Config{})
+	if err != nil {
+		return nil, err
+	}
+	return newRunService(provider, model, logger, tools.NewRegistry(), tools.Authorization{Policy: policy})
 }
 
-func newRunService(provider llm.Provider, model string, logger *slog.Logger, registry *tools.Registry) (*RunService, error) {
-	executor, err := tools.NewExecutor(registry, logger, tools.DefaultTimeout)
+func newRunService(provider llm.Provider, model string, logger *slog.Logger, registry *tools.Registry, authorization tools.Authorization) (*RunService, error) {
+	executor, err := tools.NewExecutor(registry, logger, tools.DefaultTimeout, authorization)
 	if err != nil {
 		return nil, fmt.Errorf("construct tool executor: %w", err)
 	}

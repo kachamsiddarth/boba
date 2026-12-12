@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"boba/internal/llm"
+	"boba/internal/permissions"
 	"boba/internal/tools"
 )
 
@@ -66,7 +67,11 @@ func TestAgentWithValidatedTools(t *testing.T) {
 			if err := r.Register(fakeTool{&executed, tt.toolErr}); err != nil {
 				t.Fatal(err)
 			}
-			e, err := tools.NewExecutor(r, logger, tools.DefaultTimeout)
+			policy, err := permissions.NewPolicy(permissions.Config{Tools: map[string]permissions.Decision{"fake": permissions.Allow}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, err := tools.NewExecutor(r, logger, tools.DefaultTimeout, tools.Authorization{Policy: policy})
 			if err != nil {
 				t.Fatal(err)
 			}

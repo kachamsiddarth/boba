@@ -14,6 +14,7 @@ func newRootCommand(out, errOut io.Writer, lookup func(string) (string, bool)) *
 	var configPath, logLevel string
 	root := &cobra.Command{
 		Use:               "boba",
+		Version:           app.Version,
 		Short:             "Your LLM. Your Tools. Your Runtime.",
 		Long:              "Boba is a Go-powered AI agent runtime and developer-agent platform.\nSend a message to a configured model with run.",
 		Args:              cobra.NoArgs,
@@ -24,6 +25,7 @@ func newRootCommand(out, errOut io.Writer, lookup func(string) (string, bool)) *
 	}
 	root.SetOut(out)
 	root.SetErr(errOut)
+	root.SetVersionTemplate("{{.Name}} {{.Version}}\n")
 	root.PersistentFlags().StringVar(&configPath, "config", "", "Read configuration from an explicit YAML file")
 	root.PersistentFlags().StringVar(&logLevel, "log-level", "", "Log level: debug, info, warn, error (overrides BOBA_LOG_LEVEL)")
 	root.AddCommand(newRunCommand(&configPath, &logLevel, lookup))

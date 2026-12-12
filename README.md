@@ -31,7 +31,7 @@ The calculator supports decimals, parentheses, and basic arithmetic. Optional
 workspace tools list directories, read UTF-8 files, report metadata, and search
 by filename or literal text. Optional Git tools show status, recent commits,
 staged or unstaged diffs, and local branches. The model decides when to request
-a tool. Boba validates and executes each call.
+a tool. Boba validates and authorizes each call before execution.
 
 ## Getting started
 
@@ -101,6 +101,31 @@ workspace:
 Both categories default to off. Roots must resolve to existing project
 directories below the filesystem or drive root. Git requires a Git executable
 on PATH and an ordinary trusted checkout at the workspace root.
+
+### Tool permissions
+
+Use exact tool names with `allow`, `deny`, or `require_approval`:
+
+```yaml
+permissions:
+  default: deny
+  tools:
+    calculator: allow
+    read_file: require_approval
+    git_diff: deny
+```
+
+An explicit `permissions` section starts from deny, so every omitted tool
+is denied. An empty section denies all tools. If you omit the entire section,
+a fixed compatibility allowlist preserves the calculator and the eight
+existing workspace and Git tools when their categories are enabled. New
+tools require a rule. Workspace and Git restrictions still apply.
+
+For `require_approval`, Boba shows the operation on stderr and waits up to
+30 seconds, subject to the run deadline. Enter `y` or `yes` to approve that
+call. Empty or invalid input, redirected input or stderr, EOF, and timeouts
+do not grant approval. Every call needs its own approval. Permission decisions
+and approval outcomes appear in structured logs without arguments or previews.
 
 ## Usage
 

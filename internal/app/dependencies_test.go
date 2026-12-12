@@ -53,7 +53,7 @@ func TestProviderConstruction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := application.BuildRunService(nil, nil, nil); err == nil {
+	if _, err := application.BuildRunService(nil, nil, nil, nil); err == nil {
 		t.Fatal("missing config accepted")
 	}
 	cfg := &config.LLM{Provider: "openai-compatible", BaseURL: "https://example.invalid/v1", Model: "model", APIKeyEnv: "BOBA_TEST_KEY", Timeout: "1s"}
@@ -62,10 +62,10 @@ func TestProviderConstruction(t *testing.T) {
 			t.Fatalf("unexpected secret lookup: %s", name)
 		}
 		return ""
-	}, nil); !errors.Is(err, llm.ErrAuthentication) || !strings.Contains(err.Error(), "BOBA_TEST_KEY") {
+	}, nil, nil); !errors.Is(err, llm.ErrAuthentication) || !strings.Contains(err.Error(), "BOBA_TEST_KEY") {
 		t.Fatalf("error = %v", err)
 	}
-	if _, err := application.BuildRunService(cfg, func(string) string { return "credential-sentinel" }, nil); err != nil {
+	if _, err := application.BuildRunService(cfg, func(string) string { return "credential-sentinel" }, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 }

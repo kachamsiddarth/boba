@@ -79,7 +79,7 @@ func TestWorkspaceToolIntegration(t *testing.T) {
 					}
 				}
 				return final, nil
-			}), "fake-model")
+			}), "fake-model", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
