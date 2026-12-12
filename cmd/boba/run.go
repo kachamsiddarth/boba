@@ -10,7 +10,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func newRunCommand(configPath, logLevel *string, getenv func(string) string) *cobra.Command {
+func newRunCommand(configPath, logLevel *string, lookup func(string) (string, bool)) *cobra.Command {
 	return &cobra.Command{
 		Use:   "run MESSAGE",
 		Short: "Send one message to the configured model",
@@ -24,6 +24,10 @@ func newRunCommand(configPath, logLevel *string, getenv func(string) string) *co
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			getenv, err := config.LoadDotEnv(".env", lookup)
+			if err != nil {
+				return err
+			}
 			cfg, err := config.Load(*configPath, getenv, *logLevel)
 			if err != nil {
 				return err

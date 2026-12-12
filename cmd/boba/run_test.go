@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"boba/internal/llm"
@@ -27,6 +28,7 @@ func writeRunConfig(t *testing.T, base string) string {
 }
 
 func TestRunCommand(t *testing.T) {
+	t.Chdir(t.TempDir())
 	for _, status := range []int{200, 401} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -39,11 +41,11 @@ func TestRunCommand(t *testing.T) {
 			}))
 			defer server.Close()
 			var out, stderr bytes.Buffer
-			cmd := newRootCommand(&out, &stderr, func(name string) string {
+			cmd := newRootCommand(&out, &stderr, func(name string) (string, bool) {
 				if name == "TEST_API_KEY" {
-					return "credential-sentinel"
+					return "credential-sentinel", true
 				}
-				return ""
+				return "", false
 			})
 			cmd.SetArgs([]string{"--config", writeRunConfig(t, server.URL), "run", "prompt-sentinel"})
 			err := cmd.Execute()
@@ -66,14 +68,15 @@ func TestRunCommand(t *testing.T) {
 }
 
 func TestRunMissingKeyAndVersionWithoutKey(t *testing.T) {
+	t.Chdir(t.TempDir())
 	path := writeRunConfig(t, "https://example.invalid/v1")
 	for _, command := range []string{"run", "version"} {
 		var out, stderr bytes.Buffer
-		cmd := newRootCommand(&out, &stderr, func(name string) string {
+		cmd := newRootCommand(&out, &stderr, func(name string) (string, bool) {
 			if name == "TEST_API_KEY" && command == "version" {
 				t.Fatal("version read API key")
 			}
-			return ""
+			return "", false
 		})
 		args := []string{"--config", path, command}
 		if command == "run" {
@@ -92,6 +95,7 @@ func TestRunMissingKeyAndVersionWithoutKey(t *testing.T) {
 }
 
 func TestRunOutputFailureAndCanceledContext(t *testing.T) {
+	t.Chdir(t.TempDir())
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"answer"}}]}`)
 	}))
@@ -100,7 +104,7 @@ func TestRunOutputFailureAndCanceledContext(t *testing.T) {
 	want := errors.New("output unavailable")
 	for _, canceled := range []bool{false, true} {
 		var stderr bytes.Buffer
-		cmd := newRootCommand(failingWriter{want}, &stderr, func(string) string { return "test-key" })
+		cmd := newRootCommand(failingWriter{want}, &stderr, func(string) (string, bool) { return "test-key", true })
 		cmd.SetArgs([]string{"--config", path, "--log-level", "info", "run", "hello"})
 		ctx, cancel := context.WithCancel(context.Background())
 		if canceled {
@@ -114,6 +118,86 @@ func TestRunOutputFailureAndCanceledContext(t *testing.T) {
 			}
 		} else if !errors.Is(err, want) {
 			t.Fatalf("error = %v", err)
+		}
+	}
+}
+
+func TestRunDotEnvCredential(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		process string
+		present bool
+		want    string
+	}{
+		{"file fallback", "", false, "dotenv-secret"},
+		{"process wins", "process-secret", true, "process-secret"},
+		{"empty process wins", "", true, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := os.WriteFile(".env", []byte("TEST_API_KEY='stale-secret'\nTEST_API_KEY=\"dotenv-secret\"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("TEST_API_KEY", tt.process)
+			if !tt.present {
+				if err := os.Unsetenv("TEST_API_KEY"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				calls.Add(1)
+				if req.Header.Get("Authorization") != "Bearer "+tt.want || tt.want == "" {
+					t.Error("unexpected provider authorization")
+				}
+				io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"answer"}}]}`)
+			}))
+			defer server.Close()
+			var out, stderr bytes.Buffer
+			cmd := newRootCommand(&out, &stderr, os.LookupEnv)
+			// Keep YAML outside cwd to verify that dotenv is resolved from cwd.
+			cmd.SetArgs([]string{"--config", writeRunConfig(t, server.URL), "run", "example"})
+			err := cmd.Execute()
+			if tt.want == "" {
+				if !errors.Is(err, llm.ErrAuthentication) || calls.Load() != 0 || out.Len() != 0 {
+					t.Fatalf("empty override: error=%v calls=%d", err, calls.Load())
+				}
+			} else if err != nil || calls.Load() != 1 || out.String() != "answer\n" || !strings.Contains(stderr.String(), "DEBUG") {
+				t.Fatalf("run failed or debug logging inactive: error=%v calls=%d", err, calls.Load())
+			}
+			diagnostics := out.String() + stderr.String() + fmt.Sprint(err)
+			for _, secret := range []string{"stale-secret", "dotenv-secret", "process-secret"} {
+				if strings.Contains(diagnostics, secret) {
+					t.Fatal("credential was exposed in command output")
+				}
+			}
+			if value, ok := os.LookupEnv("TEST_API_KEY"); value != tt.process || ok != tt.present {
+				t.Fatal("process environment changed")
+			}
+		})
+	}
+}
+
+func TestMalformedDotEnvOnlyAffectsRun(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile(".env", []byte("# comment\nTEST_API_KEY=\"private-marker"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{nil, {"--help"}, {"run", "--help"}, {"version"}, {"run", "example"}} {
+		var out, stderr bytes.Buffer
+		cmd := newRootCommand(&out, &stderr, nil)
+		cmd.SetArgs(append([]string{}, args...))
+		err := cmd.Execute()
+		executesRun := len(args) == 2 && args[1] == "example"
+		if executesRun {
+			if err == nil || !strings.Contains(err.Error(), ".env line 2:") {
+				t.Fatalf("run error = %v", err)
+			}
+		} else if err != nil {
+			t.Fatalf("%v should bypass .env: %v", args, err)
+		}
+		if strings.Contains(out.String()+stderr.String()+fmt.Sprint(err), "private-marker") {
+			t.Fatal("dotenv contents leaked")
 		}
 	}
 }

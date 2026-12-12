@@ -13,13 +13,20 @@ import (
 	"boba/internal/config"
 	"boba/internal/llm"
 	"boba/internal/llm/adapters/openai_compatible"
+	"boba/internal/tools"
+	"boba/internal/tools/calculator"
+	"boba/internal/tools/filesystem"
+	gittools "boba/internal/tools/git"
+	"boba/internal/workspace"
 )
 
 // Version identifies an unreleased development build.
 const Version = "dev"
 
 type Application struct {
-	logger *slog.Logger
+	logger    *slog.Logger
+	workspace config.Workspace
+	root      *workspace.Root
 }
 
 // New is the composition point for application dependencies. It does not change
@@ -27,6 +34,17 @@ type Application struct {
 func New(cfg config.Config, logOutput io.Writer) (*Application, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
+	}
+	path, err := cfg.Workspace.ResolveRoot()
+	if err != nil {
+		return nil, err
+	}
+	var root *workspace.Root
+	if path != "" {
+		root, err = workspace.New(path)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if logOutput == nil {
 		return nil, fmt.Errorf("log output is required")
@@ -36,7 +54,7 @@ func New(cfg config.Config, logOutput io.Writer) (*Application, error) {
 		return nil, fmt.Errorf("invalid logging level")
 	}
 	logger := slog.New(slog.NewJSONHandler(logOutput, &slog.HandlerOptions{Level: level}))
-	return &Application{logger: logger}, nil
+	return &Application{logger: logger, workspace: cfg.Workspace, root: root}, nil
 }
 
 func (a *Application) Version(ctx context.Context) string {
@@ -67,5 +85,26 @@ func (a *Application) BuildRunService(cfg *config.LLM, getenv func(string) strin
 	if err != nil {
 		return nil, err
 	}
-	return NewRunService(provider, cfg.Model, a.logger)
+	return a.newWorkspaceRunService(provider, cfg.Model)
+}
+
+func (a *Application) newWorkspaceRunService(provider llm.Provider, model string) (*RunService, error) {
+	registry := tools.NewRegistry()
+	builtins := []tools.Tool{calculator.Tool{}}
+	if a.workspace.Filesystem.Enabled {
+		builtins = append(builtins, filesystem.NewTools(a.root)...)
+	}
+	if a.workspace.Git.Enabled {
+		queries, err := gittools.NewTools(a.root)
+		if err != nil {
+			return nil, err
+		}
+		builtins = append(builtins, queries...)
+	}
+	for _, tool := range builtins {
+		if err := registry.Register(tool); err != nil {
+			return nil, fmt.Errorf("register %s: %w", tool.Name(), err)
+		}
+	}
+	return newRunService(provider, model, a.logger, registry)
 }

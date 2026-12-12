@@ -17,7 +17,10 @@ type RunService struct {
 
 // NewRunService wires the agent and executor to an empty tool registry.
 func NewRunService(provider llm.Provider, model string, logger *slog.Logger) (*RunService, error) {
-	registry := tools.NewRegistry()
+	return newRunService(provider, model, logger, tools.NewRegistry())
+}
+
+func newRunService(provider llm.Provider, model string, logger *slog.Logger, registry *tools.Registry) (*RunService, error) {
 	executor, err := tools.NewExecutor(registry, logger, tools.DefaultTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("construct tool executor: %w", err)

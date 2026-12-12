@@ -8,6 +8,7 @@ import (
 )
 
 func TestCommands(t *testing.T) {
+	t.Chdir(t.TempDir())
 	for _, tt := range []struct {
 		name    string
 		args    []string
@@ -29,7 +30,7 @@ func TestCommands(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var out, stderr bytes.Buffer
-			cmd := newRootCommand(&out, &stderr, func(string) string { return "" })
+			cmd := newRootCommand(&out, &stderr, nil)
 			cmd.SetArgs(tt.args)
 			err := cmd.Execute()
 			if (err != nil) != tt.wantErr {
@@ -48,7 +49,7 @@ func TestCommands(t *testing.T) {
 func TestHelpSkipsConfiguration(t *testing.T) {
 	for _, args := range [][]string{{"--help"}, {"version", "--help"}, {"run", "--help"}, {}} {
 		var out bytes.Buffer
-		cmd := newRootCommand(&out, &out, func(string) string { t.Fatal("help read environment"); return "" })
+		cmd := newRootCommand(&out, &out, func(string) (string, bool) { t.Fatal("help read environment"); return "", false })
 		cmd.SetArgs(append([]string{"--config", "nonexistent.yaml"}, args...))
 		if err := cmd.Execute(); err != nil {
 			t.Fatal(err)
@@ -58,11 +59,11 @@ func TestHelpSkipsConfiguration(t *testing.T) {
 
 func TestLogLevelFlagOverridesEnvironment(t *testing.T) {
 	var out, stderr bytes.Buffer
-	cmd := newRootCommand(&out, &stderr, func(name string) string {
+	cmd := newRootCommand(&out, &stderr, func(name string) (string, bool) {
 		if name != "BOBA_LOG_LEVEL" {
 			t.Fatalf("unexpected environment lookup: %s", name)
 		}
-		return "invalid"
+		return "invalid", true
 	})
 	cmd.SetArgs([]string{"version", "--log-level", "debug"})
 	if err := cmd.Execute(); err != nil {

@@ -10,7 +10,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func newRootCommand(out, errOut io.Writer, getenv func(string) string) *cobra.Command {
+func newRootCommand(out, errOut io.Writer, lookup func(string) (string, bool)) *cobra.Command {
 	var configPath, logLevel string
 	root := &cobra.Command{
 		Use:               "boba",
@@ -26,12 +26,19 @@ func newRootCommand(out, errOut io.Writer, getenv func(string) string) *cobra.Co
 	root.SetErr(errOut)
 	root.PersistentFlags().StringVar(&configPath, "config", "", "Read configuration from an explicit YAML file")
 	root.PersistentFlags().StringVar(&logLevel, "log-level", "", "Log level: debug, info, warn, error (overrides BOBA_LOG_LEVEL)")
-	root.AddCommand(newRunCommand(&configPath, &logLevel, getenv))
+	root.AddCommand(newRunCommand(&configPath, &logLevel, lookup))
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
 		Short: "Print the Boba version",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			getenv := func(name string) string {
+				if lookup == nil {
+					return ""
+				}
+				value, _ := lookup(name)
+				return value
+			}
 			cfg, err := config.Load(configPath, getenv, logLevel)
 			if err != nil {
 				return err

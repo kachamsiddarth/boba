@@ -7,6 +7,36 @@ import (
 	"testing"
 )
 
+func TestWorkspaceConfiguration(t *testing.T) {
+	base := t.TempDir()
+	project := filepath.Join(base, "project")
+	if err := os.Mkdir(project, 0700); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(base, "boba.yaml")
+	if err := os.WriteFile(configPath, []byte("workspace:\n  root: project\n  filesystem:\n    enabled: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(configPath, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Workspace.Root != project || !cfg.Workspace.Filesystem.Enabled || cfg.Workspace.Git.Enabled {
+		t.Fatalf("workspace=%+v", cfg.Workspace)
+	}
+	if root, err := cfg.Workspace.ResolveRoot(); err != nil || root == "" {
+		t.Fatalf("root=%q error=%v", root, err)
+	}
+	for _, input := range []string{"workspace:\n  git:\n    enabled: true\n", "workspace:\n  root: .\n  filesystem:\n    unknown: true\n", "workspace:\n  root: '  '\n"} {
+		if err := os.WriteFile(configPath, []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(configPath, nil, ""); err == nil {
+			t.Fatalf("accepted invalid config %q", input)
+		}
+	}
+}
+
 func TestLoad(t *testing.T) {
 	for _, tt := range []struct {
 		name, yaml, env, flag, want string

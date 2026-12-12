@@ -8,8 +8,9 @@ Boba is an open-source, provider-independent AI agent harness built in Go.
 It aims to connect language models to useful tools while keeping
 execution, permissions, and context under the runtime's control.
 
-Today, Boba lets you send one message to a configured OpenAI-compatible model
-and read its response from the terminal.
+Send a message to a configured OpenAI-compatible model from your terminal.
+Boba can evaluate arithmetic and, when enabled, inspect a local workspace
+and report read-only Git information.
 
 ## Core design
 
@@ -26,10 +27,11 @@ and read its response from the terminal.
 Available now: single-message model requests, help and version commands, strict
 YAML configuration, structured logging, cancellation, and normalized errors.
 
-The runtime can coordinate validated tool calls when tools are registered.
-The CLI ships with an empty registry, so normal use sends your message and
-prints the model's answer. Developer tools, sessions, MCP connections, plugins,
-interactive mode, streaming, and automatic retries are outside current CLI usage.
+The calculator supports decimals, parentheses, and basic arithmetic. Optional
+workspace tools list directories, read UTF-8 files, report metadata, and search
+by filename or literal text. Optional Git tools show status, recent commits,
+staged or unstaged diffs, and local branches. The model decides when to request
+a tool. Boba validates and executes each call.
 
 ## Getting started
 
@@ -78,27 +80,63 @@ section and a nonempty API key. Version validates supplied configuration but
 does not read the key; help skips configuration loading entirely.
 
 Logging levels are `debug`, `info`, `warn`, and `error`, case-insensitive.
-Precedence is a nonempty `--log-level` flag, then `BOBA_LOG_LEVEL`, then YAML,
-then `info`. No other configuration environment overrides are supported.
+Precedence is a nonempty `--log-level` flag, then a nonempty effective
+`BOBA_LOG_LEVEL`, then YAML, then `info`.
 YAML does not expand environment variables. Unknown fields, duplicate fields,
 invalid value types, and multiple YAML documents are rejected.
 
+The calculator is available without workspace configuration. To enable local
+project inspection, add the following to the YAML. Use `.` for a YAML file
+at the project root or `..` for one in the project's `configs/` directory.
+
+```yaml
+workspace:
+  root: .
+  filesystem:
+    enabled: true
+  git:
+    enabled: true
+```
+
+Both categories default to off. Roots must resolve to existing project
+directories below the filesystem or drive root. Git requires a Git executable
+on PATH and an ordinary trusted checkout at the workspace root.
+
 ## Usage
 
-Set the key for your terminal session and run a message:
+For local development, create a UTF-8 file named `.env` in the directory
+you run Boba from. Put your key under the name selected by `llm.api_key_env`.
+For the example configuration, the file looks like this:
+
+```dotenv
+GROQ_API_KEY=YOUR_API_KEY
+```
+
+Replace the placeholder in the file, keep `.env` private, and run from the
+project directory in a fresh PowerShell terminal:
 
 ```powershell
-$env:GROQ_API_KEY = "YOUR_API_KEY"
 .\dist\boba.exe --config configs/boba.example.yaml run "Explain how Go interfaces work"
 .\dist\boba.exe run --help
 ```
 
-Replace the placeholder key locally; do not store it in a script or commit it.
+`boba run` reads only the current directory's optional `.env`. Process
+variables take precedence even when set to an empty value. The last duplicate
+key in the file wins. Values are literal, with optional single or double
+quotes. Missing files are ignored, and malformed entries report line
+numbers without printing their contents. Help and version skip `.env`.
+See [local setup](boba-docs/SETUP.md) for the supported syntax.
+
 The `run` command accepts exactly one nonempty message. Only the assistant's
 text goes to stdout. Logs and errors go to stderr; failures exit nonzero.
 Use `--log-level debug` to include request duration and success/failure logs.
 The run deadline is two minutes, with each model request additionally subject
 to the configured timeout. Provider response bodies larger than 4 MiB are rejected.
+
+Try `Calculate 245 * 89`, `Find Go files containing TODO`, or
+`Show my last five commits`. The calculator uses exact rational arithmetic.
+Terminating results print as exact decimals. Repeating results print an exact
+fraction and a labeled 18-place approximation.
 
 ## Project documentation
 
@@ -137,5 +175,9 @@ only the configured credential variable when constructing a model client.
 It does not log prompts, response text, authorization headers, or raw provider
 error bodies. Returned HTTP/transport errors use safe categories and preserve
 error identity. Redirects are refused to keep credentials at the configured
-endpoint. Configure only endpoints you trust: running a message sends its text
-and API key to that endpoint. Review model output before acting on it.
+endpoint. Configure only endpoints you trust. Boba sends the prompt and any
+requested tool results to that endpoint, so file contents and diffs can disclose
+project data. Filesystem tools reject paths outside the workspace, skip links
+during traversal, and exclude common sensitive names such as `.env` and `.git`.
+Git queries use isolated configuration and bounded output. Enable them only
+for a trusted checkout and keep sensitive data outside the workspace.

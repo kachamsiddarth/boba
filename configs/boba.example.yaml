@@ -8,3 +8,12 @@ llm:
   model: openai/gpt-oss-120b
   api_key_env: GROQ_API_KEY
   timeout: 60s
+
+
+# Optional workspace tools
+workspace:
+  root: ..
+  filesystem:
+    enabled: true
+  git:
+    enabled: true

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -14,8 +15,48 @@ import (
 )
 
 type Config struct {
-	Logging Logging `yaml:"logging"`
-	LLM     *LLM    `yaml:"llm,omitempty"`
+	Logging   Logging   `yaml:"logging"`
+	LLM       *LLM      `yaml:"llm,omitempty"`
+	Workspace Workspace `yaml:"workspace,omitempty"`
+}
+
+// Workspace controls explicit access to local project data.
+type Workspace struct {
+	Root       string   `yaml:"root"`
+	Filesystem Category `yaml:"filesystem"`
+	Git        Category `yaml:"git"`
+}
+
+// Category opts into one set of workspace tools.
+type Category struct {
+	Enabled bool `yaml:"enabled"`
+}
+
+// ResolveRoot validates and canonicalizes the user-selected workspace.
+func (w Workspace) ResolveRoot() (string, error) {
+	if w.Root == "" {
+		if w.Filesystem.Enabled || w.Git.Enabled {
+			return "", errors.New("workspace.root is required for filesystem or Git tools")
+		}
+		return "", nil
+	}
+	absolute, err := filepath.Abs(w.Root)
+	if err != nil {
+		return "", errors.New("could not resolve workspace.root")
+	}
+	root, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return "", errors.New("workspace.root must identify an accessible directory")
+	}
+	root = filepath.Clean(root)
+	if root == filepath.Dir(root) {
+		return "", errors.New("workspace.root must be a project directory below the filesystem root")
+	}
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return "", errors.New("workspace.root must identify an accessible directory")
+	}
+	return root, nil
 }
 
 // LLM stores a credential reference, never the credential itself.
@@ -104,6 +145,16 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 	if cfg.LLM != nil && cfg.LLM.Timeout == "" {
 		cfg.LLM.Timeout = "60s"
 	}
+	if cfg.Workspace.Root != "" && !filepath.IsAbs(cfg.Workspace.Root) {
+		if strings.TrimSpace(cfg.Workspace.Root) == "" || filepath.VolumeName(cfg.Workspace.Root) != "" || strings.HasPrefix(cfg.Workspace.Root, "\\") {
+			return Config{}, errors.New("workspace.root must be an absolute path or a path relative to the configuration file")
+		}
+		absolute, err := filepath.Abs(filepath.Join(filepath.Dir(path), cfg.Workspace.Root))
+		if err != nil {
+			return Config{}, errors.New("could not resolve workspace.root")
+		}
+		cfg.Workspace.Root = absolute
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -113,6 +164,9 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 func (c Config) Validate() error {
 	switch strings.ToLower(c.Logging.Level) {
 	case "debug", "info", "warn", "error":
+		if strings.TrimSpace(c.Workspace.Root) == "" && (c.Workspace.Root != "" || c.Workspace.Filesystem.Enabled || c.Workspace.Git.Enabled) {
+			return errors.New("workspace.root is required for workspace tools and must not be blank")
+		}
 		if c.LLM != nil {
 			return c.LLM.Validate()
 		}
