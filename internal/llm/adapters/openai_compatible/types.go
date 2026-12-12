@@ -1,14 +1,90 @@
 package openai_compatible
 
+import (
+	"encoding/json"
+	"strings"
+
+	"boba/internal/llm"
+)
+
 // Wire types belong to this adapter, independently of the internal contract.
 type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string         `json:"role"`
+	Content    string         `json:"content"`
+	ToolCalls  []chatToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string         `json:"tool_call_id,omitempty"`
+}
+
+type chatToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string  `json:"name"`
+		Arguments *string `json:"arguments"`
+	} `json:"function"`
+}
+
+type chatTool struct {
+	Type     string `json:"type"`
+	Function struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+	} `json:"function"`
 }
 
 type chatRequest struct {
-	Model    string        `json:"model"`
-	Messages []chatMessage `json:"messages"`
+	Model      string        `json:"model"`
+	Messages   []chatMessage `json:"messages"`
+	Tools      []chatTool    `json:"tools,omitempty"`
+	ToolChoice string        `json:"tool_choice,omitempty"`
+}
+
+func encodeMessage(message llm.Message) (chatMessage, error) {
+	wire := chatMessage{Role: string(message.Role), Content: message.Content}
+	switch message.Role {
+	case llm.RoleSystem, llm.RoleUser, llm.RoleAssistant, llm.RoleTool:
+	default:
+		return chatMessage{}, invalid("unsupported message role")
+	}
+	if message.Role == llm.RoleTool {
+		if strings.TrimSpace(message.ToolCallID) == "" {
+			return chatMessage{}, invalid("tool result requires a call ID")
+		}
+		wire.ToolCallID = message.ToolCallID
+	} else if message.ToolCallID != "" {
+		return chatMessage{}, invalid("unexpected tool result ID")
+	}
+	if len(message.ToolCalls) > 0 && message.Role != llm.RoleAssistant {
+		return chatMessage{}, invalid("only assistant messages may request tools")
+	}
+	if strings.TrimSpace(message.Content) == "" && len(message.ToolCalls) == 0 && message.Role != llm.RoleTool {
+		return chatMessage{}, invalid("message content is required")
+	}
+	for _, call := range message.ToolCalls {
+		arguments := string(call.Arguments)
+		entry := chatToolCall{ID: call.ID, Type: "function"}
+		entry.Function.Name = call.Name
+		entry.Function.Arguments = &arguments
+		wire.ToolCalls = append(wire.ToolCalls, entry)
+	}
+	return wire, nil
+}
+
+func decodeMessage(wire chatMessage) (llm.Message, error) {
+	if wire.Role != "assistant" || (strings.TrimSpace(wire.Content) == "" && len(wire.ToolCalls) == 0) {
+		return llm.Message{}, failure("response must contain assistant text or tool calls")
+	}
+	message := llm.Message{Role: llm.RoleAssistant, Content: wire.Content}
+	for _, call := range wire.ToolCalls {
+		if call.Type != "function" || strings.TrimSpace(call.ID) == "" || strings.TrimSpace(call.Function.Name) == "" || call.Function.Arguments == nil {
+			return llm.Message{}, failure("malformed assistant tool call")
+		}
+		message.ToolCalls = append(message.ToolCalls, llm.ToolCall{
+			ID: call.ID, Name: call.Function.Name, Arguments: json.RawMessage(*call.Function.Arguments),
+		})
+	}
+	return message, nil
 }
 
 type chatResponse struct {

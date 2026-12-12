@@ -1,0 +1,134 @@
+// Package agent orchestrates bounded model requests and sequential tool calls.
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"boba/internal/llm"
+	"boba/internal/tools"
+)
+
+const (
+	// MaxProviderRequests bounds model requests per run.
+	MaxProviderRequests = 8
+	// MaxToolCalls bounds attempted calls, including rejected calls.
+	MaxToolCalls = 16
+	// RunTimeout bounds the entire conversation.
+	RunTimeout = 2 * time.Minute
+)
+
+// ErrLimit identifies an exhausted request or call budget.
+var ErrLimit = errors.New("agent execution limit reached")
+
+// Definitions supplies the tools advertised at the start of a run.
+type Definitions interface{ Definitions() []llm.ToolDefinition }
+
+// Executor validates and invokes individual tool calls.
+type Executor interface {
+	Execute(context.Context, llm.ToolCall) (string, error)
+}
+
+// Agent coordinates one in-memory conversation per Run call.
+type Agent struct {
+	provider    llm.Provider
+	definitions Definitions
+	executor    Executor
+	model       string
+	logger      *slog.Logger
+}
+
+// New assembles an agent with explicit dependencies.
+func New(provider llm.Provider, definitions Definitions, executor Executor, model string, logger *slog.Logger) (*Agent, error) {
+	if provider == nil || definitions == nil || executor == nil || strings.TrimSpace(model) == "" || logger == nil {
+		return nil, errors.New("agent requires a provider, tool definitions, executor, model, and logger")
+	}
+	return &Agent{provider, definitions, executor, model, logger}, nil
+}
+
+// Run returns the final assistant response or an execution error.
+func (a *Agent) Run(ctx context.Context, message string) (llm.Response, error) {
+	if strings.TrimSpace(message) == "" {
+		return llm.Response{}, fmt.Errorf("%w: message must not be empty", llm.ErrInvalidRequest)
+	}
+	ctx, cancel := context.WithTimeout(ctx, RunTimeout)
+	defer cancel()
+	req := llm.Request{Model: a.model, Messages: []llm.Message{{Role: llm.RoleUser, Content: message}}, Tools: a.definitions.Definitions()}
+	remainingCalls := MaxToolCalls
+	for iteration := 1; iteration <= MaxProviderRequests; iteration++ {
+		if err := ctx.Err(); err != nil {
+			return llm.Response{}, err
+		}
+		start := time.Now()
+		response, err := a.provider.Complete(ctx, req)
+		a.logger.DebugContext(ctx, "model request completed", "iteration", iteration, "duration", time.Since(start), "success", err == nil)
+		if err != nil {
+			return llm.Response{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return llm.Response{}, err
+		}
+		assistant := response.Message
+		if assistant.Role != llm.RoleAssistant || (len(assistant.ToolCalls) == 0 && strings.TrimSpace(assistant.Content) == "") {
+			return llm.Response{}, fmt.Errorf("%w: expected assistant text or tool calls", llm.ErrProvider)
+		}
+		if len(assistant.ToolCalls) == 0 {
+			return response, nil
+		}
+		if iteration == MaxProviderRequests {
+			return llm.Response{}, fmt.Errorf("%w: no provider requests remain", ErrLimit)
+		}
+		if len(assistant.ToolCalls) > remainingCalls {
+			return llm.Response{}, fmt.Errorf("%w: tool batch exceeds remaining call budget", ErrLimit)
+		}
+		if err := validateBatch(assistant.ToolCalls); err != nil {
+			return llm.Response{}, err
+		}
+		remainingCalls -= len(assistant.ToolCalls)
+		req.Messages = append(req.Messages, assistant)
+		for _, call := range assistant.ToolCalls {
+			if err := ctx.Err(); err != nil {
+				return llm.Response{}, err
+			}
+			result, err := a.executor.Execute(ctx, call)
+			if err != nil {
+				result = recoverableMessage(err)
+				if result == "" {
+					return llm.Response{}, err
+				}
+			}
+			req.Messages = append(req.Messages, llm.Message{Role: llm.RoleTool, ToolCallID: call.ID, ToolName: call.Name, Content: result})
+		}
+	}
+	return llm.Response{}, ErrLimit
+}
+
+func validateBatch(calls []llm.ToolCall) error {
+	ids := make(map[string]struct{}, len(calls))
+	for _, call := range calls {
+		if strings.TrimSpace(call.ID) == "" {
+			return fmt.Errorf("%w: tool call is missing an ID", llm.ErrProvider)
+		}
+		if _, exists := ids[call.ID]; exists {
+			return fmt.Errorf("%w: duplicate tool call ID", llm.ErrProvider)
+		}
+		ids[call.ID] = struct{}{}
+	}
+	return nil
+}
+
+func recoverableMessage(err error) string {
+	if errors.Is(err, tools.ErrInfrastructure) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return ""
+	}
+	for _, category := range []error{tools.ErrUnknownTool, tools.ErrInvalidArguments, tools.ErrToolFailed, tools.ErrToolTimeout, tools.ErrResultTooLarge} {
+		if errors.Is(err, category) {
+			return "Tool error: " + category.Error()
+		}
+	}
+	return ""
+}

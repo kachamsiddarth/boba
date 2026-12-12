@@ -4,8 +4,8 @@
 
 ## About Boba
 
-Boba is a Go-powered, provider-independent AI agent runtime and developer-agent
-platform. It aims to connect language models to useful tools while keeping
+Boba is an open-source, provider-independent AI agent harness built in Go.
+It aims to connect language models to useful tools while keeping
 execution, permissions, and context under the runtime's control.
 
 Today, Boba lets you send one message to a configured OpenAI-compatible model
@@ -26,10 +26,10 @@ and read its response from the terminal.
 Available now: single-message model requests, help and version commands, strict
 YAML configuration, structured logging, cancellation, and normalized errors.
 
-The intended platform also includes a bounded agent loop, controlled developer
-tools, sessions, MCP connections, and plugins. These are planned capabilities;
-they are not available in the current executable. There is no interactive mode,
-streaming, tool execution, or automatic retry.
+The runtime can coordinate validated tool calls when tools are registered.
+The CLI ships with an empty registry, so normal use sends your message and
+prints the model's answer. Developer tools, sessions, MCP connections, plugins,
+interactive mode, streaming, and automatic retries are outside current CLI usage.
 
 ## Getting started
 
@@ -97,8 +97,8 @@ Replace the placeholder key locally; do not store it in a script or commit it.
 The `run` command accepts exactly one nonempty message. Only the assistant's
 text goes to stdout. Logs and errors go to stderr; failures exit nonzero.
 Use `--log-level debug` to include request duration and success/failure logs.
-Requests are not retried automatically. Responses larger than 4 MiB and
-responses without assistant text are rejected.
+The run deadline is two minutes, with each model request additionally subject
+to the configured timeout. Provider response bodies larger than 4 MiB are rejected.
 
 ## Project documentation
 
@@ -124,7 +124,8 @@ Run `go test -race ./...` where CGO and a compatible C compiler are configured;
 normal builds and tests do not require CGO.
 
 Packages: `cmd/boba` handles the CLI; `internal/app` constructs dependencies
-and orchestrates requests; `internal/config` loads settings; `internal/llm`
+and invokes the bounded loop in `internal/agent`; `internal/tools` registers
+and validates tool calls; `internal/config` loads settings; `internal/llm`
 defines shared contracts; its `adapters/openai_compatible` package handles HTTP.
 The local module path is `boba`; choose a canonical module path before publishing
 it for import by other Go projects.

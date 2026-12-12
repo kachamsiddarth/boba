@@ -4,41 +4,32 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"strings"
-	"time"
 
+	"boba/internal/agent"
 	"boba/internal/llm"
+	"boba/internal/tools"
 )
 
+// RunService exposes the agent through the application's run entry point.
 type RunService struct {
-	provider llm.Provider
-	model    string
-	logger   *slog.Logger
+	agent *agent.Agent
 }
 
+// NewRunService wires the agent and executor to an empty tool registry.
 func NewRunService(provider llm.Provider, model string, logger *slog.Logger) (*RunService, error) {
-	if provider == nil || strings.TrimSpace(model) == "" || logger == nil {
-		return nil, fmt.Errorf("run service requires a provider, model, and logger")
+	registry := tools.NewRegistry()
+	executor, err := tools.NewExecutor(registry, logger, tools.DefaultTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("construct tool executor: %w", err)
 	}
-	return &RunService{provider: provider, model: model, logger: logger}, nil
+	engine, err := agent.New(provider, registry, executor, model, logger)
+	if err != nil {
+		return nil, fmt.Errorf("construct run agent: %w", err)
+	}
+	return &RunService{agent: engine}, nil
 }
 
-// Run makes exactly one provider call. Prompts and response text are not logged.
+// Run executes one bounded conversation.
 func (s *RunService) Run(ctx context.Context, message string) (llm.Response, error) {
-	if strings.TrimSpace(message) == "" {
-		return llm.Response{}, fmt.Errorf("%w: message must not be empty", llm.ErrInvalidRequest)
-	}
-	if err := ctx.Err(); err != nil {
-		return llm.Response{}, err
-	}
-	start := time.Now()
-	response, err := s.provider.Complete(ctx, llm.Request{
-		Model:    s.model,
-		Messages: []llm.Message{{Role: llm.RoleUser, Content: message}},
-	})
-	s.logger.DebugContext(ctx, "model request completed", "duration", time.Since(start), "success", err == nil)
-	if err != nil {
-		return llm.Response{}, err
-	}
-	return response, nil
+	return s.agent.Run(ctx, message)
 }

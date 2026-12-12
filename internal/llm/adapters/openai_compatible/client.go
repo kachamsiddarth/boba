@@ -80,13 +80,21 @@ func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, e
 	}
 	wire := chatRequest{Model: model, Messages: make([]chatMessage, len(req.Messages))}
 	for i, message := range req.Messages {
-		if message.Role != llm.RoleSystem && message.Role != llm.RoleUser && message.Role != llm.RoleAssistant {
-			return llm.Response{}, invalid("unsupported message role")
+		encoded, err := encodeMessage(message)
+		if err != nil {
+			return llm.Response{}, err
 		}
-		if strings.TrimSpace(message.Content) == "" {
-			return llm.Response{}, invalid("message content is required")
-		}
-		wire.Messages[i] = chatMessage{Role: string(message.Role), Content: message.Content}
+		wire.Messages[i] = encoded
+	}
+	for _, definition := range req.Tools {
+		tool := chatTool{Type: "function"}
+		tool.Function.Name = definition.Name
+		tool.Function.Description = definition.Description
+		tool.Function.Parameters = definition.InputSchema
+		wire.Tools = append(wire.Tools, tool)
+	}
+	if len(wire.Tools) > 0 {
+		wire.ToolChoice = "auto"
 	}
 	body, err := json.Marshal(wire)
 	if err != nil {
@@ -119,11 +127,15 @@ func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, e
 	if err := json.Unmarshal(data, &result); err != nil {
 		return llm.Response{}, failure("malformed response JSON")
 	}
-	if len(result.Choices) == 0 || result.Choices[0].Message.Role != "assistant" || strings.TrimSpace(result.Choices[0].Message.Content) == "" {
-		return llm.Response{}, failure("response must contain an assistant message with text")
+	if len(result.Choices) == 0 {
+		return llm.Response{}, failure("response has no choices")
+	}
+	message, err := decodeMessage(result.Choices[0].Message)
+	if err != nil {
+		return llm.Response{}, err
 	}
 	return llm.Response{
-		Message:      llm.Message{Role: llm.RoleAssistant, Content: result.Choices[0].Message.Content},
+		Message:      message,
 		FinishReason: result.Choices[0].FinishReason,
 		Usage:        llm.Usage{PromptTokens: result.Usage.PromptTokens, CompletionTokens: result.Usage.CompletionTokens, TotalTokens: result.Usage.TotalTokens},
 	}, nil

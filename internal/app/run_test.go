@@ -27,8 +27,11 @@ func TestRunService(t *testing.T) {
 	calls := 0
 	provider := fakeProvider(func(gotCtx context.Context, req llm.Request) (llm.Response, error) {
 		calls++
-		if gotCtx != ctx {
-			t.Error("caller context was not preserved")
+		if gotCtx.Value(contextKey{}) != ctx.Value(contextKey{}) {
+			t.Error("caller context value was not preserved")
+		}
+		if _, ok := gotCtx.Deadline(); !ok {
+			t.Error("agent did not propagate a run deadline")
 		}
 		if !reflect.DeepEqual(req, llm.Request{Model: "test-model", Messages: []llm.Message{{Role: llm.RoleUser, Content: "prompt-sentinel"}}}) {
 			t.Errorf("request = %+v", req)
