@@ -1,3 +1,10 @@
-# Phase 0 supports logging only. Keep credentials out of configuration files.
+# Keep credentials out of configuration files. Select an available model.
 logging:
   level: info
+
+llm:
+  provider: openai-compatible
+  base_url: https://api.groq.com/openai/v1
+  model: openai/gpt-oss-120b
+  api_key_env: GROQ_API_KEY
+  timeout: 60s

@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"boba/internal/config"
+	"boba/internal/llm"
 )
 
 func TestLogging(t *testing.T) {
@@ -41,6 +45,28 @@ func TestLogging(t *testing.T) {
 				t.Fatalf("unexpected log event: %v", event)
 			}
 		})
+	}
+}
+
+func TestProviderConstruction(t *testing.T) {
+	application, err := New(config.Default(), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := application.BuildRunService(nil, nil, nil); err == nil {
+		t.Fatal("missing config accepted")
+	}
+	cfg := &config.LLM{Provider: "openai-compatible", BaseURL: "https://example.invalid/v1", Model: "model", APIKeyEnv: "BOBA_TEST_KEY", Timeout: "1s"}
+	if _, err := application.BuildRunService(cfg, func(name string) string {
+		if name != cfg.APIKeyEnv {
+			t.Fatalf("unexpected secret lookup: %s", name)
+		}
+		return ""
+	}, nil); !errors.Is(err, llm.ErrAuthentication) || !strings.Contains(err.Error(), "BOBA_TEST_KEY") {
+		t.Fatalf("error = %v", err)
+	}
+	if _, err := application.BuildRunService(cfg, func(string) string { return "credential-sentinel" }, nil); err != nil {
+		t.Fatal(err)
 	}
 }
 

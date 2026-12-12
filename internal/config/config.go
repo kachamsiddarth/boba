@@ -5,14 +5,62 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
 
 type Config struct {
 	Logging Logging `yaml:"logging"`
+	LLM     *LLM    `yaml:"llm,omitempty"`
+}
+
+// LLM stores a credential reference, never the credential itself.
+type LLM struct {
+	Provider  string `yaml:"provider"`
+	BaseURL   string `yaml:"base_url"`
+	Model     string `yaml:"model"`
+	APIKeyEnv string `yaml:"api_key_env"`
+	Timeout   string `yaml:"timeout"`
+}
+
+func (c *LLM) Validate() error {
+	if c == nil {
+		return fmt.Errorf("LLM configuration is missing; use --config with an llm section")
+	}
+	if c.Provider != "openai-compatible" {
+		return fmt.Errorf("llm.provider must be openai-compatible")
+	}
+	u, err := url.Parse(c.BaseURL)
+	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(c.BaseURL, "#") || u.Opaque != "" {
+		return fmt.Errorf("llm.base_url must be HTTP(S), without credentials, query, or fragment")
+	}
+	if strings.TrimSpace(c.Model) == "" {
+		return fmt.Errorf("llm.model is required")
+	}
+	if !validEnvName(c.APIKeyEnv) {
+		return fmt.Errorf("llm.api_key_env must be an environment-variable name, such as BOBA_API_KEY")
+	}
+	duration, err := time.ParseDuration(c.Timeout)
+	if err != nil || duration <= 0 {
+		return fmt.Errorf("llm.timeout must be a positive duration, such as 60s")
+	}
+	return nil
+}
+
+func validEnvName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		if r != '_' && !(r >= 'A' && r <= 'Z') && !(r >= 'a' && r <= 'z') && !(i > 0 && r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
 }
 
 type Logging struct {
@@ -37,7 +85,7 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 		decoder.KnownFields(true)
 		if err := decoder.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 			// YAML errors can quote values. Keep file contents out of diagnostics.
-			return Config{}, fmt.Errorf("invalid configuration: expected YAML with logging.level only")
+			return Config{}, fmt.Errorf("invalid configuration: check YAML syntax, field names, and value types")
 		}
 		var extra any
 		if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
@@ -53,6 +101,9 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 		cfg.Logging.Level = logLevel
 	}
 	cfg.Logging.Level = strings.ToLower(cfg.Logging.Level)
+	if cfg.LLM != nil && cfg.LLM.Timeout == "" {
+		cfg.LLM.Timeout = "60s"
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -62,6 +113,9 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 func (c Config) Validate() error {
 	switch strings.ToLower(c.Logging.Level) {
 	case "debug", "info", "warn", "error":
+		if c.LLM != nil {
+			return c.LLM.Validate()
+		}
 		return nil
 	default:
 		return fmt.Errorf("invalid logging.level: use debug, info, warn, or error")

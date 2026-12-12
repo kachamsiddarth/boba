@@ -18,7 +18,11 @@ func TestCommands(t *testing.T) {
 		{"help", []string{"--help"}, "version", false},
 		{"version", []string{"version"}, "boba dev\n", false},
 		{"version help", []string{"version", "--help"}, "Print the Boba version", false},
-		{"unknown command", []string{"run"}, "", true},
+		{"unknown command", []string{"tools"}, "", true},
+		{"run missing message", []string{"run"}, "", true},
+		{"run extra message", []string{"run", "one", "two"}, "", true},
+		{"run blank message", []string{"run", " \t"}, "", true},
+		{"run missing configuration", []string{"run", "hello"}, "", true},
 		{"unknown flag", []string{"--unknown"}, "", true},
 		{"root argument", []string{"unexpected"}, "", true},
 		{"version argument", []string{"version", "unexpected"}, "", true},
@@ -42,7 +46,7 @@ func TestCommands(t *testing.T) {
 }
 
 func TestHelpSkipsConfiguration(t *testing.T) {
-	for _, args := range [][]string{{"--help"}, {"version", "--help"}, {}} {
+	for _, args := range [][]string{{"--help"}, {"version", "--help"}, {"run", "--help"}, {}} {
 		var out bytes.Buffer
 		cmd := newRootCommand(&out, &out, func(string) string { t.Fatal("help read environment"); return "" })
 		cmd.SetArgs(append([]string{"--config", "nonexistent.yaml"}, args...))

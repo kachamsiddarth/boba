@@ -1,103 +1,140 @@
 # Boba
 
-**Your LLM. Your Tools. Your Runtime.**
+**Your LLM. Your Tools. Your Runtime.Boba Harness :)**
 
-Boba is a Go-powered, provider-independent AI agent runtime and extensible
-developer-agent platform. The current implementation is the Phase 0 CLI
-foundation. Model calls, agent execution, tools, sessions, and integrations
-will arrive in later phases.
+## About Boba
 
-Read the [product documentation](boba-docs/README.md),
-[architecture](boba-docs/ARCHITECTURE.md),
-[implementation plan](boba-docs/IMPLEMENTATION_PLAN.md), and
-[contributor instructions](AGENTS.md).
+Boba is a Go-powered, provider-independent AI agent runtime and developer-agent
+platform. It aims to connect language models to useful tools while keeping
+execution, permissions, and context under the runtime's control.
 
-## Build and run
+Today, Boba lets you send one message to a configured OpenAI-compatible model
+and read its response from the terminal.
 
-Run these commands from this directory using Go 1.27.3 or newer. Git is
-managed manually; no Git initialization or remote setup is required to build.
-No API key, Node.js, Python, Docker, SQLite, or external server is needed.
+## Core design
+
+- **Provider independence:** application services use a small model interface;
+  provider-specific HTTP and JSON types stay inside adapters.
+- **Controlled execution:** the broader design puts tool validation and
+  authorization in Boba, rather than letting models execute actions directly.
+- **Modular architecture:** one Go executable with explicit dependencies.
+- **Security:** credentials come from a named environment variable; requests have
+  deadlines, responses have size limits, and diagnostics omit sensitive payloads.
+
+## Capabilities
+
+Available now: single-message model requests, help and version commands, strict
+YAML configuration, structured logging, cancellation, and normalized errors.
+
+The intended platform also includes a bounded agent loop, controlled developer
+tools, sessions, MCP connections, and plugins. These are planned capabilities;
+they are not available in the current executable. There is no interactive mode,
+streaming, tool execution, or automatic retry.
+
+## Getting started
+
+Requires Go 1.27.3 or newer and access to an OpenAI-compatible chat-completions
+endpoint. No Node.js, Python, Docker, database, or provider SDK is required.
+
+From the repository root in PowerShell:
 
 ```powershell
 go mod download
-go run ./cmd/boba --help
-go run ./cmd/boba version
 go build -o dist/boba.exe ./cmd/boba
 .\dist\boba.exe --help
 .\dist\boba.exe version
 ```
 
 On Unix, build with `go build -o dist/boba ./cmd/boba` and run `./dist/boba`.
-`version` prints `boba dev`: this foundation is an unreleased development build.
-The root command with no arguments displays help. Unknown commands, invalid
-flags, unexpected arguments, and invalid configuration return a nonzero exit
-status with an error on stderr. No future feature commands are registered.
+The development version prints `boba dev`.
 
-## Configuration and logging
+## Configuration
 
-Phase 0 supports only `logging.level`: `debug`, `info`, `warn`, or `error`
-(case-insensitive), defaulting to `info`. YAML is the v1 configuration format.
-Configuration is loaded only for executable application commands, currently
-`version`. Help never requires a valid config file or environment.
+Pass a YAML file explicitly with `--config`; Boba does not discover files
+automatically. Start with [configs/boba.example.yaml](configs/boba.example.yaml):
 
-Precedence, highest first:
-
-1. A nonempty `--log-level` flag.
-2. A nonempty `BOBA_LOG_LEVEL` environment variable.
-3. An explicitly selected `--config` YAML file.
-4. Safe built-in defaults.
-
-```powershell
-go run ./cmd/boba --config configs/boba.example.yaml version
-$env:BOBA_LOG_LEVEL = "warn"
-go run ./cmd/boba version --log-level debug
-Remove-Item Env:BOBA_LOG_LEVEL
+```yaml
+logging:
+  level: info
+llm:
+  provider: openai-compatible
+  base_url: https://api.groq.com/openai/v1
+  model: your-model-name
+  api_key_env: GROQ_API_KEY
+  timeout: 60s
 ```
 
-There is no implicit file discovery or environment expansion within YAML.
-Empty files use defaults; unknown fields, malformed YAML, duplicate fields,
-multiple documents, and unsupported log levels are rejected. Diagnostics omit
-configuration values. Credentials are neither configured nor read in Phase 0.
-Do not store secrets in YAML or source control.
+Select a model offered by your endpoint. `base_url` is the API base, usually
+ending in `/v1`; Boba appends `/chat/completions` once. URLs must use HTTP or
+HTTPS and cannot contain embedded credentials, query strings, or fragments.
+Use HTTPS for hosted providers and HTTP only for trusted local development.
 
-Logs use `log/slog` JSON on stderr, with command output on stdout. The version
-command emits a debug event when requested; default invocations stay quiet.
-The application owns its logger without replacing the global default.
+`api_key_env` is the name of the variable containing the key, never the key
+itself. `timeout` is a positive Go duration and defaults to `60s` when omitted.
+The provider, URL, model, and environment-variable name have no defaults.
 
-## Development checks
+The `llm` section is optional for help and version. `run` requires a valid
+section and a nonempty API key. Version validates supplied configuration but
+does not read the key; help skips configuration loading entirely.
 
-These commands work directly in PowerShell; Make is not required:
+Logging levels are `debug`, `info`, `warn`, and `error`, case-insensitive.
+Precedence is a nonempty `--log-level` flag, then `BOBA_LOG_LEVEL`, then YAML,
+then `info`. No other configuration environment overrides are supported.
+YAML does not expand environment variables. Unknown fields, duplicate fields,
+invalid value types, and multiple YAML documents are rejected.
+
+## Usage
+
+Set the key for your terminal session and run a message:
+
+```powershell
+$env:GROQ_API_KEY = "YOUR_API_KEY"
+.\dist\boba.exe --config configs/boba.example.yaml run "Explain how Go interfaces work"
+.\dist\boba.exe run --help
+```
+
+Replace the placeholder key locally; do not store it in a script or commit it.
+The `run` command accepts exactly one nonempty message. Only the assistant's
+text goes to stdout. Logs and errors go to stderr; failures exit nonzero.
+Use `--log-level debug` to include request duration and success/failure logs.
+Requests are not retried automatically. Responses larger than 4 MiB and
+responses without assistant text are rejected.
+
+## Project documentation
+
+- [Product overview](boba-docs/README.md) and [requirements](boba-docs/PRD.md)
+- [Architecture](boba-docs/ARCHITECTURE.md) and [folder structure](boba-docs/FOLDER_STRUCTURE.md)
+- [Technology stack](boba-docs/TECH_STACK.md) and [implementation details](boba-docs/IMPLEMENTATION_DETAILS.md)
+- [Delivery roadmap](boba-docs/IMPLEMENTATION_PLAN.md) and [local setup](boba-docs/SETUP.md)
+- [Tools catalog](boba-docs/TOOLS_CATALOG.md) and [plugin design](boba-docs/PLUGIN_SYSTEM.md)
+
+## Development
 
 ```powershell
 gofmt -w .
+gofmt -l .
 go test ./...
 go vet ./...
 go build ./...
+go mod verify
 ```
 
-`go build ./...` verifies all packages; use the explicit `-o` build above for
-a runnable binary. For coverage, use `go test -cover ./...`. Run
-`go test -race ./...` where CGO and a compatible C compiler are configured;
-the normal build and tests do not require CGO. Tests use temporary files and
-injected environment lookups, with no API keys or live provider requests.
+Tests use fake providers and local HTTP servers, with no live credentials.
+Run `go test -race ./...` where CGO and a compatible C compiler are configured;
+normal builds and tests do not require CGO.
 
-## Current structure and decisions
+Packages: `cmd/boba` handles the CLI; `internal/app` constructs dependencies
+and orchestrates requests; `internal/config` loads settings; `internal/llm`
+defines shared contracts; its `adapters/openai_compatible` package handles HTTP.
+The local module path is `boba`; choose a canonical module path before publishing
+it for import by other Go projects.
 
-- `cmd/boba`: process lifecycle, Cobra parsing, and output.
-- `internal/app`: explicit dependency construction and application behavior.
-- `internal/config`: YAML loading, environment overrides, defaults, validation.
-- `configs/boba.example.yaml`: the supported Phase 0 configuration.
-- `boba-docs`: the complete product specification and phased roadmap.
+## Security
 
-Only implemented packages exist. The module path is temporarily `boba` because
-no canonical hosting path has been supplied. Before publishing a Go module,
-choose its canonical path and update `go.mod` and internal imports together.
-The existing `boba-docs/` directory is preserved rather than moving its files.
-
-Direct dependencies are pinned: Cobra `v1.10.2` (Apache-2.0) for CLI parsing
-and the YAML organization's `go.yaml.in/yaml/v3 v3.0.6` (MIT and Apache-2.0
-notices; see upstream LICENSE) for strict YAML decoding. Cobra brings pflag
-`v1.0.9` and mousetrap `v1.1.0` indirectly. No other runtime libraries are
-introduced. Versions were verified with `go list -m` before adoption.
-
-
+Never put API keys in YAML, command flags, logs, or source control. Boba reads
+only the configured credential variable when constructing a model client.
+It does not log prompts, response text, authorization headers, or raw provider
+error bodies. Returned HTTP/transport errors use safe categories and preserve
+error identity. Redirects are refused to keep credentials at the configured
+endpoint. Configure only endpoints you trust: running a message sends its text
+and API key to that endpoint. Review model output before acting on it.
