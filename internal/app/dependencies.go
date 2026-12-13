@@ -13,6 +13,8 @@ import (
 	"boba/internal/agent"
 	"boba/internal/config"
 	"boba/internal/contextwindow"
+	"boba/internal/integrations"
+	"boba/internal/integrations/github"
 	"boba/internal/llm"
 	"boba/internal/llm/adapters/openai_compatible"
 	"boba/internal/permissions"
@@ -27,16 +29,30 @@ import (
 const Version = "dev"
 
 type Application struct {
-	logger    *slog.Logger
-	workspace config.Workspace
-	root      *workspace.Root
-	policy    *permissions.Policy
-	selector  agent.ContextSelector
+	logger            *slog.Logger
+	workspace         config.Workspace
+	root              *workspace.Root
+	policy            *permissions.Policy
+	selector          agent.ContextSelector
+	githubConfig      config.GitHub
+	githubCredentials github.CredentialProvider
+	githubTransport   http.RoundTripper
+}
+
+type Option func(*Application)
+
+// WithGitHubCredentials supplies a local profile resolver and an optional
+// trusted HTTP transport dedicated to GitHub.
+func WithGitHubCredentials(provider github.CredentialProvider, transport http.RoundTripper) Option {
+	return func(a *Application) {
+		a.githubCredentials = provider
+		a.githubTransport = transport
+	}
 }
 
 // New is the composition point for application dependencies. It does not change
 // the process-wide default logger or create files.
-func New(cfg config.Config, logOutput io.Writer) (*Application, error) {
+func New(cfg config.Config, logOutput io.Writer, options ...Option) (*Application, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -53,6 +69,10 @@ func New(cfg config.Config, logOutput io.Writer) (*Application, error) {
 	}}
 	if cfg.Permissions != nil {
 		rules = *cfg.Permissions
+	} else if cfg.Integrations.GitHub.UsesProjectApp() {
+		rules.Tools["github_list_repositories"] = permissions.RequireApproval
+		rules.Tools["github_list_issues"] = permissions.RequireApproval
+		rules.Tools["github_list_pull_requests"] = permissions.RequireApproval
 	}
 	policy, err := permissions.NewPolicy(rules)
 	if err != nil {
@@ -85,7 +105,11 @@ func New(cfg config.Config, logOutput io.Writer) (*Application, error) {
 		}
 		selector = window
 	}
-	return &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: policy, selector: selector}, nil
+	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: policy, selector: selector, githubConfig: cfg.Integrations.GitHub}
+	for _, option := range options {
+		option(a)
+	}
+	return a, nil
 }
 
 func (a *Application) Version(ctx context.Context) string {
@@ -137,7 +161,46 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 			return nil, fmt.Errorf("register %s: %w", tool.Name(), err)
 		}
 	}
-	return newRunService(provider, model, a.logger, registry, tools.Authorization{
-		Policy: a.policy, Approval: approval, Preview: a.previewApproval,
+	manager, err := a.startIntegrations(registry)
+	if err != nil {
+		return nil, err
+	}
+	service, err := newRunService(provider, model, a.logger, registry, tools.Authorization{
+		Policy: a.policy, Approval: approval, Preview: a.previewForRegistry(registry),
 	}, agent.WithContextSelector(a.selector))
+	if err != nil {
+		if closeErr := manager.Close(); closeErr != nil {
+			a.logger.Warn("integration cleanup failed")
+		}
+		return nil, err
+	}
+	service.integrations = manager
+	return service, nil
+}
+
+func (a *Application) startIntegrations(registry *tools.Registry) (*integrations.Manager, error) {
+	cfg := a.githubConfig
+	if !cfg.Enabled {
+		return nil, nil
+	}
+	profile := cfg.ProfileName()
+	provider := a.githubCredentials
+	if provider == nil {
+		local, err := github.NewLocalCredentials(cfg.EffectiveClientID(), nil)
+		if err != nil {
+			a.logger.Warn("GitHub tools unavailable", "profile", profile, "reason", github.CredentialDiagnostic(err))
+			return nil, nil
+		}
+		provider = local
+	}
+	source, err := provider.Source(profile)
+	if err != nil || source == nil {
+		a.logger.Warn("GitHub tools unavailable", "profile", profile, "reason", github.CredentialDiagnostic(err))
+		return nil, nil
+	}
+	integration, err := github.New(profile, source, a.githubTransport, a.logger)
+	if err != nil {
+		return nil, err
+	}
+	return integrations.Start(registry, integration)
 }

@@ -79,6 +79,10 @@ func (h *terminalApproval) disable() {
 }
 
 func (h *terminalApproval) RequestApproval(ctx context.Context, req permissions.ApprovalRequest) (permissions.Outcome, error) {
+	return h.confirm(ctx, approvalPrompt(req))
+}
+
+func (h *terminalApproval) confirm(ctx context.Context, prompt string) (permissions.Outcome, error) {
 	if !h.mu.TryLock() {
 		return permissions.Unavailable, nil
 	}
@@ -88,7 +92,7 @@ func (h *terminalApproval) RequestApproval(ctx context.Context, req permissions.
 	}
 	ctx, cancel := context.WithTimeout(ctx, h.timeout)
 	defer cancel()
-	if _, err := io.WriteString(h.out, approvalPrompt(req)); err != nil {
+	if _, err := io.WriteString(h.out, prompt); err != nil {
 		h.disable()
 		return permissions.Unavailable, err
 	}

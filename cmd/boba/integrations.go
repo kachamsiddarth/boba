@@ -1,0 +1,208 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"boba/internal/authflow"
+	"boba/internal/config"
+	"boba/internal/credentials"
+	githubintegration "boba/internal/integrations/github"
+	"boba/internal/permissions"
+	"github.com/spf13/cobra"
+)
+
+func newIntegrationsCommand(configPath, logLevel *string, lookup func(string) (string, bool)) *cobra.Command {
+	parent := &cobra.Command{Use: "integrations", Short: "Manage external integrations"}
+	github := &cobra.Command{Use: "github", Short: "GitHub integration"}
+	load := func() (config.GitHub, error) {
+		cfg, err := config.Load(*configPath, func(name string) string {
+			if lookup == nil {
+				return ""
+			}
+			value, _ := lookup(name)
+			return value
+		}, *logLevel)
+		return cfg.Integrations.GitHub, err
+	}
+	github.AddCommand(githubConnectCommand(load, connectGitHub))
+	github.AddCommand(githubProfileCommands(load, func(clientID string) (*githubintegration.LocalCredentials, error) {
+		return githubintegration.NewLocalCredentials(clientID, nil)
+	})...)
+	parent.AddCommand(github)
+	return parent
+}
+
+// githubProfileFlag supplies an empty override only when the flag was omitted.
+func githubProfileFlag(cmd *cobra.Command, run func(*cobra.Command, string) error) *cobra.Command {
+	var profile string
+	cmd.Flags().StringVar(&profile, "profile", "", "Credential profile (uses the configured profile or default when omitted)")
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		if !cmd.Flags().Changed("profile") {
+			return run(cmd, "")
+		}
+		if !credentials.ValidProfileName(profile) {
+			return errors.New("--profile must contain 1 to 64 ASCII letters, digits, underscores, or hyphens")
+		}
+		return run(cmd, profile)
+	}
+	return cmd
+}
+
+func selectedGitHubProfile(cfg config.GitHub, override string) string {
+	if override != "" {
+		return override
+	}
+	return cfg.ProfileName()
+}
+
+func githubConnectCommand(load func() (config.GitHub, error), authorize func(*cobra.Command, config.GitHub, string, bool) error) *cobra.Command {
+	var origin string
+	var fake bool
+	connect := githubProfileFlag(&cobra.Command{
+		Use: "connect", Short: "Connect a GitHub account through the broker", Args: cobra.NoArgs,
+	}, func(cmd *cobra.Command, profile string) error {
+		var cfg config.GitHub
+		broker := origin
+		if fake {
+			if broker == "" {
+				return errors.New("the development fake issuer requires --broker")
+			}
+		} else {
+			var err error
+			cfg, err = load()
+			if err != nil {
+				return err
+			}
+			broker, err = cfg.ConnectBroker(origin)
+			if err != nil {
+				return err
+			}
+		}
+		cfg.CredentialProfile = selectedGitHubProfile(cfg, profile)
+		return authorize(cmd, cfg, broker, fake)
+	})
+	connect.Flags().StringVar(&origin, "broker", "", "Override the trusted HTTPS broker origin for development")
+	connect.Flags().BoolVar(&fake, "dev-fake-issuer", false, "development only: test browser handoff without connecting GitHub")
+	return connect
+}
+
+func connectGitHub(cmd *cobra.Command, cfg config.GitHub, broker string, fake bool) error {
+	client, err := authflow.NewClient(broker, nil)
+	if err != nil {
+		return err
+	}
+	consent := approvalForTerminal(cmd.InOrStdin(), cmd.ErrOrStderr())
+	defer consent.Close()
+	action := "GitHub authorization"
+	if fake {
+		action = "a test-only GitHub handoff"
+	}
+	outcome, err := consent.confirm(cmd.Context(), fmt.Sprintf("Open the browser for %s via %s? [y/N]: ", action, broker))
+	if err != nil {
+		return err
+	}
+	if outcome != permissions.Approved {
+		return errors.New("browser handoff requires explicit interactive consent")
+	}
+	store, err := credentials.OpenLocal()
+	if err != nil {
+		return err
+	}
+	launch := func(ctx context.Context, target string) error {
+		if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Opening browser for authorization…"); err != nil {
+			return err
+		}
+		return openBrowser(ctx, target)
+	}
+	if fake {
+		err = store.WithTemporarySigningKey(cmd.Context(), func(key credentials.SigningKey) error {
+			return client.Connect(cmd.Context(), key, launch)
+		})
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(cmd.OutOrStdout(), "Development handoff completed. No GitHub account was connected.")
+		return err
+	}
+	login, err := client.ConnectGitHub(cmd.Context(), store, cfg.CredentialProfile, cfg.EffectiveClientID(), launch)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Connected to GitHub as %s. Credentials saved securely.\n", login)
+	return err
+}
+
+func githubProfileCommands(load func() (config.GitHub, error), open func(string) (*githubintegration.LocalCredentials, error)) []*cobra.Command {
+	status := githubProfileFlag(&cobra.Command{
+		Use: "status", Short: "Show the saved GitHub connection", Args: cobra.NoArgs,
+	}, func(cmd *cobra.Command, profile string) error {
+		cfg, err := load()
+		if err != nil {
+			return err
+		}
+		name := selectedGitHubProfile(cfg, profile)
+		local, err := open(cfg.EffectiveClientID())
+		var info githubintegration.ProfileStatus
+		if err == nil {
+			info, err = local.Status(cmd.Context(), name)
+		}
+		if cmd.Context().Err() != nil {
+			return cmd.Context().Err()
+		}
+		var out strings.Builder
+		state, reconnect := "connected", "no (local check only)"
+		if err != nil {
+			state, reconnect = "disconnected", "yes, or resolve the storage/configuration issue below"
+		}
+		fmt.Fprintf(&out, "GitHub status: %s\nCredential profile: %s\n", state, name)
+		if info.Login != "" {
+			fmt.Fprintf(&out, "Account: %s (ID %s)\nAccess token expires: %s\nRefresh token expires: %s\n",
+				info.Login, info.AccountID, info.AccessExpires.UTC().Format(time.RFC3339), info.RefreshExpires.UTC().Format(time.RFC3339))
+		}
+		fmt.Fprintf(&out, "Reconnect needed: %s\n", reconnect)
+		if err != nil {
+			fmt.Fprintln(&out, githubintegration.CredentialDiagnostic(err))
+		}
+		_, err = fmt.Fprint(cmd.OutOrStdout(), out.String())
+		return err
+	})
+	var yes bool
+	disconnect := githubProfileFlag(&cobra.Command{
+		Use: "disconnect", Short: "Remove the saved local GitHub connection", Args: cobra.NoArgs,
+	}, func(cmd *cobra.Command, profile string) error {
+		cfg, err := load()
+		if err != nil {
+			return err
+		}
+		name := selectedGitHubProfile(cfg, profile)
+		local, err := open(cfg.EffectiveClientID())
+		if err != nil {
+			return errors.New(githubintegration.CredentialDiagnostic(err))
+		}
+		if !yes {
+			consent := approvalForTerminal(cmd.InOrStdin(), cmd.ErrOrStderr())
+			defer consent.Close()
+			outcome, err := consent.confirm(cmd.Context(), fmt.Sprintf("Remove local GitHub credential profile %q? [y/N]: ", name))
+			if err != nil {
+				return err
+			}
+			if outcome != permissions.Approved {
+				return errors.New("disconnect requires interactive confirmation or --yes")
+			}
+		}
+		if err := local.Disconnect(cmd.Context(), name); err != nil {
+			if cmd.Context().Err() != nil {
+				return cmd.Context().Err()
+			}
+			return fmt.Errorf("could not remove local GitHub profile: %s", githubintegration.CredentialDiagnostic(err))
+		}
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "GitHub credential profile %q is disconnected locally.\n", name)
+		return err
+	})
+	disconnect.Flags().BoolVar(&yes, "yes", false, "Confirm local credential removal without prompting")
+	return []*cobra.Command{status, disconnect}
+}

@@ -27,6 +27,9 @@ permissions:
     read_file: allow
     git_status: allow
     git_diff: allow
+    # github_list_repositories: allow
+    # github_list_issues: allow
+    # github_list_pull_requests: allow
 
 # Optional. The default is boba/state/sessions.db in your OS user config directory.
 # Set a private local .db path outside the workspace to override that location.
@@ -37,3 +40,11 @@ permissions:
 # context:
 #   token_budget: 8192
 #   response_token_reserve: 1024
+
+# Optional GitHub settings. Use the public Client ID of the App used to connect.
+# Tokens are loaded from Windows Credential Manager.
+# integrations:
+#   github:
+#     enabled: true
+#     credential_profile: default
+#     client_id: "YOUR_GITHUB_APP_CLIENT_ID"

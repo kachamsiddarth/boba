@@ -6,9 +6,22 @@ import (
 	"strings"
 
 	"boba/internal/permissions"
+	"boba/internal/tools"
 )
 
 var errPreview = errors.New("tool has no safe approval preview")
+
+func (a *Application) previewForRegistry(registry *tools.Registry) permissions.Previewer {
+	return func(name, snapshot string) (permissions.Preview, error) {
+		tool, _ := registry.Get(name)
+		if previewer, ok := tool.(interface {
+			Preview(string) (permissions.Preview, error)
+		}); ok {
+			return previewer.Preview(snapshot)
+		}
+		return a.previewApproval(name, snapshot)
+	}
+}
 
 func (a *Application) previewApproval(tool, snapshot string) (permissions.Preview, error) {
 	var input map[string]json.RawMessage

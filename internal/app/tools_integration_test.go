@@ -31,6 +31,7 @@ func TestWorkspaceToolIntegration(t *testing.T) {
 	for _, mode := range []string{"calculator only", "workspace tools", "ordinary answer"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := config.Default()
+			cfg.Integrations.GitHub.Enabled = false
 			wantNames := []string{"calculator"}
 			calls := []llm.ToolCall{{ID: "one", Name: "calculator", Arguments: json.RawMessage(`{"expression":"25+75"}`)}}
 			wantResults := []string{"100"}

@@ -42,35 +42,60 @@ func NewRegistry() *Registry {
 
 // Register validates and snapshots tool metadata before publishing the entry.
 func (r *Registry) Register(tool Tool) error {
-	if nilTool(tool) {
-		return errors.New("tool is required")
-	}
-	name, description := tool.Name(), tool.Description()
-	if !permissions.ValidToolName(name) {
-		return errors.New("tool name must contain 1–64 letters, digits, underscores, or hyphens")
-	}
-	if strings.TrimSpace(description) == "" || len(description) > 4096 {
-		return errors.New("tool description must be nonempty and at most 4096 bytes")
-	}
-	schema := tool.InputSchema()
-	if len(schema) > MaxArgumentBytes {
-		return errors.New("tool schema exceeds 64 KiB")
-	}
-	schema = slices.Clone(schema)
-	validate, err := compileSchema(schema)
-	if err != nil {
-		return err
+	return r.RegisterBatch([]Tool{tool})
+}
+
+// RegisterBatch validates all entries before publishing any of them.
+func (r *Registry) RegisterBatch(batch []Tool) error {
+	pending := make(map[string]registered, len(batch))
+	for _, tool := range batch {
+		entry, err := prepareRegistration(tool)
+		if err != nil {
+			return err
+		}
+		name := entry.definition.Name
+		if _, exists := pending[name]; exists {
+			return errors.New("tool name is already registered")
+		}
+		pending[name] = entry
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, exists := r.entries[name]; exists {
-		return errors.New("tool name is already registered")
+	for name := range pending {
+		if _, exists := r.entries[name]; exists {
+			return errors.New("tool name is already registered")
+		}
 	}
 	if r.entries == nil {
 		r.entries = make(map[string]registered)
 	}
-	r.entries[name] = registered{tool, llm.ToolDefinition{Name: name, Description: description, InputSchema: schema}, validate}
+	for name, entry := range pending {
+		r.entries[name] = entry
+	}
 	return nil
+}
+
+func prepareRegistration(tool Tool) (registered, error) {
+	if nilTool(tool) {
+		return registered{}, errors.New("tool is required")
+	}
+	name, description := tool.Name(), tool.Description()
+	if !permissions.ValidToolName(name) {
+		return registered{}, errors.New("tool name must contain 1–64 letters, digits, underscores, or hyphens")
+	}
+	if strings.TrimSpace(description) == "" || len(description) > 4096 {
+		return registered{}, errors.New("tool description must be nonempty and at most 4096 bytes")
+	}
+	schema := tool.InputSchema()
+	if len(schema) > MaxArgumentBytes {
+		return registered{}, errors.New("tool schema exceeds 64 KiB")
+	}
+	schema = slices.Clone(schema)
+	validate, err := compileSchema(schema)
+	if err != nil {
+		return registered{}, err
+	}
+	return registered{tool, llm.ToolDefinition{Name: name, Description: description, InputSchema: schema}, validate}, nil
 }
 
 func nilTool(tool Tool) bool {

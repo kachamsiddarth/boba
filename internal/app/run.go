@@ -6,6 +6,7 @@ import (
 	"log/slog"
 
 	"boba/internal/agent"
+	"boba/internal/integrations"
 	"boba/internal/llm"
 	"boba/internal/permissions"
 	"boba/internal/tools"
@@ -13,8 +14,12 @@ import (
 
 // RunService exposes the agent through the application's run entry point.
 type RunService struct {
-	agent *agent.Agent
+	agent        *agent.Agent
+	integrations *integrations.Manager
 }
+
+// Close releases integrations after the caller finishes all runs.
+func (s *RunService) Close() error { return s.integrations.Close() }
 
 // NewRunService wires the agent and executor to an empty tool registry.
 func NewRunService(provider llm.Provider, model string, logger *slog.Logger) (*RunService, error) {

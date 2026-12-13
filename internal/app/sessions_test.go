@@ -20,6 +20,7 @@ import (
 func TestSessionContextLeavesStoredHistoryIntact(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.Default()
+	cfg.Integrations.GitHub.Enabled = false
 	cfg.Storage.Path = filepath.Join(t.TempDir(), "transcript.db")
 	cfg.Context = &config.Context{TokenBudget: 1024, ResponseTokenReserve: 128}
 	store, closeStore, err := OpenSessions(ctx, cfg, true)
@@ -85,6 +86,7 @@ func TestSessionContextLeavesStoredHistoryIntact(t *testing.T) {
 func TestRunSessionPersistsAndResumesDeniedCall(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.Default()
+	cfg.Integrations.GitHub.Enabled = false
 	cfg.Storage.Path = filepath.Join(t.TempDir(), "transcript.db")
 	cfg.Permissions = &permissions.Config{}
 	store, closeStore, err := OpenSessions(ctx, cfg, true)
@@ -145,6 +147,7 @@ func TestRunSessionPersistsAndResumesDeniedCall(t *testing.T) {
 
 func TestRunSessionFailureLeavesHistoryUnchanged(t *testing.T) {
 	cfg := config.Default()
+	cfg.Integrations.GitHub.Enabled = false
 	cfg.Storage.Path = filepath.Join(t.TempDir(), "transcript.db")
 	store, closeStore, err := OpenSessions(context.Background(), cfg, true)
 	if err != nil {

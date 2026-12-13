@@ -30,6 +30,7 @@ func newRootCommand(out, errOut io.Writer, lookup func(string) (string, bool)) *
 	root.PersistentFlags().StringVar(&logLevel, "log-level", "", "Log level: debug, info, warn, error (overrides BOBA_LOG_LEVEL)")
 	root.AddCommand(newRunCommand(&configPath, &logLevel, lookup))
 	root.AddCommand(newSessionsCommand(&configPath, &logLevel, lookup))
+	root.AddCommand(newIntegrationsCommand(&configPath, &logLevel, lookup))
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
 		Short: "Print the Boba version",

@@ -16,12 +16,13 @@ import (
 )
 
 type Config struct {
-	Logging     Logging             `yaml:"logging"`
-	LLM         *LLM                `yaml:"llm,omitempty"`
-	Workspace   Workspace           `yaml:"workspace,omitempty"`
-	Permissions *permissions.Config `yaml:"-"`
-	Storage     Storage             `yaml:"storage,omitempty"`
-	Context     *Context            `yaml:"-"`
+	Logging      Logging             `yaml:"logging"`
+	LLM          *LLM                `yaml:"llm,omitempty"`
+	Workspace    Workspace           `yaml:"workspace,omitempty"`
+	Permissions  *permissions.Config `yaml:"-"`
+	Storage      Storage             `yaml:"storage,omitempty"`
+	Context      *Context            `yaml:"-"`
+	Integrations Integrations        `yaml:"-"`
 }
 
 // Workspace controls explicit access to local project data.
@@ -113,7 +114,7 @@ type Logging struct {
 }
 
 func Default() Config {
-	return Config{Logging: Logging{Level: "info"}}
+	return Config{Logging: Logging{Level: "info"}, Integrations: defaultIntegrations()}
 }
 
 // Load uses flag > environment > explicit YAML file > defaults precedence.
@@ -130,9 +131,10 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 		decoder.KnownFields(true)
 		// Keep a node to distinguish an absent section from an explicit null.
 		wire := struct {
-			Config      `yaml:",inline"`
-			Permissions yaml.Node `yaml:"permissions"`
-			Context     yaml.Node `yaml:"context"`
+			Config       `yaml:",inline"`
+			Permissions  yaml.Node `yaml:"permissions"`
+			Context      yaml.Node `yaml:"context"`
+			Integrations yaml.Node `yaml:"integrations"`
 		}{Config: cfg}
 		if err := decoder.Decode(&wire); err != nil && !errors.Is(err, io.EOF) {
 			// YAML errors can quote values. Keep file contents out of diagnostics.
@@ -148,6 +150,10 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 			return Config{}, err
 		}
 		cfg.Context, err = loadContext(wire.Context)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.Integrations, err = loadIntegrations(wire.Integrations)
 		if err != nil {
 			return Config{}, err
 		}
@@ -186,6 +192,9 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 }
 
 func (c Config) Validate() error {
+	if err := c.Integrations.GitHub.validate(); err != nil {
+		return err
+	}
 	if c.Context != nil {
 		if err := c.Context.validate(); err != nil {
 			return err

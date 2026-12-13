@@ -1,0 +1,49 @@
+# Keep credentials out of configuration files. Select an available model.
+logging:
+  level: info
+
+llm:
+  provider: openai-compatible
+  base_url: https://api.groq.com/openai/v1
+  model: openai/gpt-oss-120b
+  api_key_env: GROQ_API_KEY
+  timeout: 60s
+
+
+# Optional workspace tools
+workspace:
+  root: ..
+  filesystem:
+    enabled: true
+  git:
+    enabled: true
+
+# Optional. Omitting the entire section allows the existing read-only tools
+# when their categories are enabled. An explicit section starts from deny.
+permissions:
+  default: deny
+  tools:
+    calculator: require_approval
+    read_file: allow
+    git_status: allow
+    git_diff: allow
+    github_list_repositories: require_approval
+    github_list_issues: require_approval
+    github_list_pull_requests: require_approval
+
+# Optional. The default is boba/state/sessions.db in your OS user config directory.
+# Set a private local .db path outside the workspace to override that location.
+# storage:
+#   path: C:/Users/your-user/AppData/Local/Boba/sessions.db
+
+# Optional. Reserve is planning headroom, not an output-token setting.
+# context:
+#   token_budget: 8192
+#   response_token_reserve: 1024
+
+# Optional GitHub foundation. An embedding application must inject a credential
+# provider. This CLI cannot connect a GitHub account yet.
+# integrations:
+#   github:
+#     enabled: true
+#     credential_profile: default

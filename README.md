@@ -20,8 +20,9 @@ and report read-only Git information.
 - **Controlled execution:** the broader design puts tool validation and
   authorization in Boba, rather than letting models execute actions directly.
 - **Modular architecture:** one Go executable with explicit dependencies.
-- **Security:** credentials come from a named environment variable; requests have
-  deadlines, responses have size limits, and diagnostics omit sensitive payloads.
+- **Security:** model API keys come from named environment variables. GitHub
+  credentials use Windows Credential Manager. Requests have deadlines,
+  responses have size limits, and diagnostics omit sensitive payloads.
 
 ## Capabilities
 
@@ -215,6 +216,22 @@ The database is plaintext, so avoid saving conversations that contain
 secrets. Deleting a session removes its records and does not guarantee
 secure erasure. Oversized history produces an error. Start another session
 to continue without modifying the saved history.
+
+## GitHub on Windows
+
+Boba includes the public Client ID of the project GitHub App. Once a release
+has a default authentication service URL, `boba integrations github connect`
+starts browser sign-in without YAML. Until that service is deployed, new
+connections need the trusted development broker URL via `--broker`.
+
+`boba integrations github status` checks the default saved profile without a
+broker. When running with the stock permission policy, the three GitHub read
+tools require interactive approval. An explicit `permissions` section controls
+its own tool decisions. [GitHub setup](boba-docs/SETUP.md#connect-a-github-app-account-on-windows)
+
+```powershell
+boba --config configs/boba.yaml run "List my accessible GitHub repositories"
+```
 
 ## Project documentation
 

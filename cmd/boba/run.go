@@ -64,6 +64,7 @@ func newRunCommand(configPath, logLevel *string, lookup func(string) (string, bo
 			if err != nil {
 				return err
 			}
+			defer service.Close()
 			var response llm.Response
 			if persistent {
 				response, err = service.RunSession(cmd.Context(), store, sessionName, args[0])
