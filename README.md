@@ -9,6 +9,7 @@ It aims to connect language models to useful tools while keeping
 execution, permissions, and context under the runtime's control.
 
 Send a message to a configured OpenAI-compatible model from your terminal.
+Boba can save completed turns into named local sessions and resume them later.
 Boba can evaluate arithmetic and, when enabled, inspect a local workspace
 and report read-only Git information.
 
@@ -36,7 +37,8 @@ a tool. Boba validates and authorizes each call before execution.
 ## Getting started
 
 Requires Go 1.27.3 or newer and access to an OpenAI-compatible chat-completions
-endpoint. No Node.js, Python, Docker, database, or provider SDK is required.
+endpoint. No Node.js, Python, Docker, separate database server, or provider
+SDK is required.
 
 From the repository root in PowerShell:
 
@@ -102,6 +104,14 @@ Both categories default to off. Roots must resolve to existing project
 directories below the filesystem or drive root. Git requires a Git executable
 on PATH and an ordinary trusted checkout at the workspace root.
 
+### Session storage
+
+Named sessions use an embedded SQLite database. The default is
+`boba/state/sessions.db` under your OS user configuration directory.
+You can override it with `storage.path` in YAML. Use a private local
+`.db` file outside the configured workspace. Relative paths resolve
+from the YAML file's directory.
+
 ### Tool permissions
 
 Use exact tool names with `allow`, `deny`, or `require_approval`:
@@ -162,6 +172,28 @@ Try `Calculate 245 * 89`, `Find Go files containing TODO`, or
 `Show my last five commits`. The calculator uses exact rational arithmetic.
 Terminating results print as exact decimals. Repeating results print an exact
 fraction and a labeled 18-place approximation.
+
+## Sessions
+
+Ordinary `run` commands are ephemeral. Create and resume a named session
+explicitly. From PowerShell:
+
+```powershell
+.\dist\boba.exe sessions new my-project
+.\dist\boba.exe --config configs/boba.example.yaml run --session my-project "Explain how Go interfaces work"
+.\dist\boba.exe --config configs/boba.example.yaml run --session my-project "Give me a short example"
+.\dist\boba.exe sessions list
+.\dist\boba.exe sessions show my-project
+.\dist\boba.exe sessions delete my-project --yes
+```
+
+Pass the same `--config` to each command when using a custom storage path.
+Session management works without a provider credential. Resuming sends
+saved conversation history and tool results to the configured model.
+The database is plaintext, so avoid saving conversations that contain
+secrets. Deleting a session removes its records and does not guarantee
+secure erasure. Oversized history produces an error. Start another session
+to continue without modifying the saved history.
 
 ## Project documentation
 

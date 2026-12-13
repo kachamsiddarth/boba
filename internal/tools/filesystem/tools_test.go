@@ -51,6 +51,13 @@ func TestWorkspaceTools(t *testing.T) {
 	put(t, filepath.Join(root, "src", "done.go"), "package src")
 	put(t, filepath.Join(root, ".env"), "secret")
 	put(t, filepath.Join(root, ".git", "config"), "unavailable")
+	for _, name := range []string{"sessions.db", "sessions.db-journal", "sessions.db-wal", "sessions.db-shm"} {
+		put(t, filepath.Join(root, name), "private session data")
+		raw, _ := json.Marshal(options{Path: name})
+		if _, err := execute(t, root, "read_file", string(raw)); err == nil {
+			t.Errorf("read session storage %s", name)
+		}
+	}
 	for _, tc := range []struct{ name, input, want string }{
 		{"list_directory", `{"path":"."}`, `{"paths":["README.md","src"],"truncated":false}`},
 		{"read_file", `{"path":"README.md"}`, "hello\n"},

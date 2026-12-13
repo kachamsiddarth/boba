@@ -3,6 +3,7 @@
 !.env.example
 *.db
 *.db-shm
+*.db-journal
 *.db-wal
 .boba/
 dist/

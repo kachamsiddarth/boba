@@ -20,6 +20,7 @@ type Config struct {
 	LLM         *LLM                `yaml:"llm,omitempty"`
 	Workspace   Workspace           `yaml:"workspace,omitempty"`
 	Permissions *permissions.Config `yaml:"-"`
+	Storage     Storage             `yaml:"storage,omitempty"`
 }
 
 // Workspace controls explicit access to local project data.
@@ -167,6 +168,11 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 		}
 		cfg.Workspace.Root = absolute
 	}
+	storage, err := cfg.Storage.resolveRelative(path)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Storage = storage
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -174,6 +180,11 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 }
 
 func (c Config) Validate() error {
+	if c.Storage.Path != "" {
+		if err := validateStoragePath(c.Storage.Path); err != nil {
+			return err
+		}
+	}
 	if c.Permissions != nil {
 		if err := c.Permissions.Validate(); err != nil {
 			return err

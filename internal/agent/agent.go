@@ -52,12 +52,28 @@ func New(provider llm.Provider, definitions Definitions, executor Executor, mode
 
 // Run returns the final assistant response or an execution error.
 func (a *Agent) Run(ctx context.Context, message string) (llm.Response, error) {
+	response, err := a.run(ctx, nil, message, nil)
+	return response, err
+}
+
+// Continue appends one complete turn to a copy of history. On failure no
+// transcript is returned for persistence.
+func (a *Agent) Continue(ctx context.Context, history []llm.Message, message string) (llm.Response, []llm.Message, error) {
+	var turn []llm.Message
+	response, err := a.run(ctx, history, message, &turn)
+	return response, turn, err
+}
+
+func (a *Agent) run(ctx context.Context, history []llm.Message, message string, turn *[]llm.Message) (llm.Response, error) {
 	if strings.TrimSpace(message) == "" {
 		return llm.Response{}, fmt.Errorf("%w: message must not be empty", llm.ErrInvalidRequest)
 	}
 	ctx, cancel := context.WithTimeout(ctx, RunTimeout)
 	defer cancel()
-	req := llm.Request{Model: a.model, Messages: []llm.Message{{Role: llm.RoleUser, Content: message}}, Tools: a.definitions.Definitions()}
+	messages := make([]llm.Message, len(history), len(history)+1)
+	copy(messages, history)
+	messages = append(messages, llm.Message{Role: llm.RoleUser, Content: message})
+	req := llm.Request{Model: a.model, Messages: messages, Tools: a.definitions.Definitions()}
 	remainingCalls := MaxToolCalls
 	for iteration := 1; iteration <= MaxProviderRequests; iteration++ {
 		if err := ctx.Err(); err != nil {
@@ -77,6 +93,9 @@ func (a *Agent) Run(ctx context.Context, message string) (llm.Response, error) {
 			return llm.Response{}, fmt.Errorf("%w: expected assistant text or tool calls", llm.ErrProvider)
 		}
 		if len(assistant.ToolCalls) == 0 {
+			if turn != nil {
+				*turn = append(req.Messages[len(history):], assistant)
+			}
 			return response, nil
 		}
 		if iteration == MaxProviderRequests {

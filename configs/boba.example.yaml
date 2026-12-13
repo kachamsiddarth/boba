@@ -27,3 +27,8 @@ permissions:
     read_file: allow
     git_status: allow
     git_diff: allow
+
+# Optional. The default is boba/state/sessions.db in your OS user config directory.
+# Set a private local .db path outside the workspace to override that location.
+# storage:
+#   path: C:/Users/your-user/AppData/Local/Boba/sessions.db

@@ -34,7 +34,9 @@ func localPath(input string) (string, error) {
 
 func hidden(name string) bool {
 	lower := strings.ToLower(name)
-	return lower == ".git" || lower == ".ssh" || lower == ".env" || strings.HasPrefix(lower, ".env.")
+	return lower == ".git" || lower == ".ssh" || lower == ".env" || strings.HasPrefix(lower, ".env.") ||
+		strings.HasSuffix(lower, ".db") || strings.HasSuffix(lower, ".db-wal") ||
+		strings.HasSuffix(lower, ".db-shm") || strings.HasSuffix(lower, ".db-journal")
 }
 
 func inspect(root *os.Root, path string) (fs.FileInfo, error) {
