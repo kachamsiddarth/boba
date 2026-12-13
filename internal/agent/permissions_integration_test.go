@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"testing"
 
+	"boba/internal/contextwindow"
 	"boba/internal/llm"
 	"boba/internal/permissions"
 	"boba/internal/tools"
@@ -73,6 +74,10 @@ func TestAgentAuthorizesEachCallIndependently(t *testing.T) {
 		{ID: "d", Name: "allow", Arguments: json.RawMessage(`{"label":"allowed"}`)},
 	}
 	requests := 0
+	selector, err := contextwindow.New(8192, 1024, contextwindow.ByteEstimator{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	a, err := New(providerFunc(func(_ context.Context, req llm.Request) (llm.Response, error) {
 		requests++
 		if requests == 1 {
@@ -88,7 +93,7 @@ func TestAgentAuthorizesEachCallIndependently(t *testing.T) {
 			}
 		}
 		return llm.Response{Message: llm.Message{Role: llm.RoleAssistant, Content: "finished"}}, nil
-	}), registry, executor, "test", logger)
+	}), registry, executor, "test", logger, WithContextSelector(selector))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -112,6 +112,27 @@ You can override it with `storage.path` in YAML. Use a private local
 `.db` file outside the configured workspace. Relative paths resolve
 from the YAML file's directory.
 
+### Context window
+
+Optionally set an estimated token budget for requests:
+
+```yaml
+context:
+  token_budget: 8192
+  response_token_reserve: 1024
+```
+
+Both values must be positive integers, with the reserve below the budget.
+Boba subtracts the reserve from the budget, then estimates the cost of the
+messages and advertised tools. Before each provider request, it keeps system
+messages, the entire current turn, and as many recent complete turns as fit.
+If mandatory content is too large, the run ends with an error. The full
+session transcript remains available through `sessions show`.
+
+The estimate uses UTF-8 byte lengths and fixed framing costs. Actual provider
+token counts may differ. The reserve is headroom for planning and does not
+set a provider output limit. Omit the block to send the full history as before.
+
 ### Tool permissions
 
 Use exact tool names with `allow`, `deny`, or `require_approval`:

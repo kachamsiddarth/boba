@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"boba/internal/agent"
 	"boba/internal/config"
+	"boba/internal/contextwindow"
 	"boba/internal/llm"
 	"boba/internal/llm/adapters/openai_compatible"
 	"boba/internal/permissions"
@@ -29,6 +31,7 @@ type Application struct {
 	workspace config.Workspace
 	root      *workspace.Root
 	policy    *permissions.Policy
+	selector  agent.ContextSelector
 }
 
 // New is the composition point for application dependencies. It does not change
@@ -74,7 +77,15 @@ func New(cfg config.Config, logOutput io.Writer) (*Application, error) {
 		return nil, fmt.Errorf("invalid logging level")
 	}
 	logger := slog.New(slog.NewJSONHandler(logOutput, &slog.HandlerOptions{Level: level}))
-	return &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: policy}, nil
+	var selector agent.ContextSelector
+	if cfg.Context != nil {
+		window, err := contextwindow.New(cfg.Context.TokenBudget, cfg.Context.ResponseTokenReserve, contextwindow.ByteEstimator{})
+		if err != nil {
+			return nil, err
+		}
+		selector = window
+	}
+	return &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: policy, selector: selector}, nil
 }
 
 func (a *Application) Version(ctx context.Context) string {
@@ -128,5 +139,5 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 	}
 	return newRunService(provider, model, a.logger, registry, tools.Authorization{
 		Policy: a.policy, Approval: approval, Preview: a.previewApproval,
-	})
+	}, agent.WithContextSelector(a.selector))
 }

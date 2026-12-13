@@ -32,3 +32,8 @@ permissions:
 # Set a private local .db path outside the workspace to override that location.
 # storage:
 #   path: C:/Users/your-user/AppData/Local/Boba/sessions.db
+
+# Optional. Reserve is planning headroom, not an output-token setting.
+# context:
+#   token_budget: 8192
+#   response_token_reserve: 1024

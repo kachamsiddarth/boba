@@ -7,13 +7,80 @@ import (
 	"io"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"boba/internal/config"
+	"boba/internal/contextwindow"
 	"boba/internal/llm"
 	"boba/internal/permissions"
 	"boba/internal/tools"
 )
+
+func TestSessionContextLeavesStoredHistoryIntact(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.Storage.Path = filepath.Join(t.TempDir(), "transcript.db")
+	cfg.Context = &config.Context{TokenBudget: 1024, ResponseTokenReserve: 128}
+	store, closeStore, err := OpenSessions(ctx, cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeStore()
+	initial, err := store.Create(ctx, "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := []llm.Message{{Role: llm.RoleUser, Content: strings.Repeat("old ", 1000)}, {Role: llm.RoleAssistant, Content: "saved"}}
+	if err := store.Append(ctx, initial, original); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(cfg, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	service, err := a.newWorkspaceRunService(fakeProvider(func(_ context.Context, req llm.Request) (llm.Response, error) {
+		calls++
+		if calls != 1 || len(req.Messages) != 1 || req.Messages[0].Content != "new" {
+			t.Fatal("request included history outside the window or exceeded the call count")
+		}
+		return llm.Response{Message: llm.Message{Role: llm.RoleAssistant, Content: "done"}}, nil
+	}), "fake", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RunSession(ctx, store, "example", "new"); err != nil {
+		t.Fatal(err)
+	}
+	before, want, err := store.Load(ctx, "example")
+	if err != nil || before.Revision != 2 || !reflect.DeepEqual(want, append(original,
+		llm.Message{Role: llm.RoleUser, Content: "new"}, llm.Message{Role: llm.RoleAssistant, Content: "done"})) {
+		t.Fatalf("trimming changed persistence: revision=%d messages=%d err=%v", before.Revision, len(want), err)
+	}
+	failingCalls := 0
+	failing, err := a.newWorkspaceRunService(fakeProvider(func(_ context.Context, _ llm.Request) (llm.Response, error) {
+		failingCalls++
+		if failingCalls != 1 {
+			t.Fatal("over-budget turn made another provider request")
+		}
+		return llm.Response{Message: llm.Message{
+			Role: llm.RoleAssistant, Content: strings.Repeat("large ", 300),
+			ToolCalls: []llm.ToolCall{{ID: "one", Name: "calculator", Arguments: json.RawMessage(`{"expression":"1+1"}`)}},
+		}}, nil
+	}), "fake", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var budgetErr *contextwindow.BudgetError
+	if _, err := failing.RunSession(ctx, store, "example", "fail"); !errors.As(err, &budgetErr) {
+		t.Fatalf("expected budget failure: %v", err)
+	}
+	after, got, err := store.Load(ctx, "example")
+	if err != nil || after != before || !reflect.DeepEqual(got, want) {
+		t.Fatal("failed context selection modified committed history")
+	}
+}
 
 func TestRunSessionPersistsAndResumesDeniedCall(t *testing.T) {
 	ctx := context.Background()

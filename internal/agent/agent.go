@@ -33,6 +33,19 @@ type Executor interface {
 	Execute(context.Context, llm.ToolCall) (string, error)
 }
 
+// ContextSelector selects messages for one provider request.
+type ContextSelector interface {
+	Select(ctx context.Context, model string, tools []llm.ToolDefinition, history, active []llm.Message) ([]llm.Message, error)
+}
+
+// Option configures an agent at construction.
+type Option func(*Agent)
+
+// WithContextSelector enables selection before each provider request.
+func WithContextSelector(selector ContextSelector) Option {
+	return func(a *Agent) { a.selector = selector }
+}
+
 // Agent coordinates one in-memory conversation per Run call.
 type Agent struct {
 	provider    llm.Provider
@@ -40,14 +53,19 @@ type Agent struct {
 	executor    Executor
 	model       string
 	logger      *slog.Logger
+	selector    ContextSelector
 }
 
 // New assembles an agent with explicit dependencies.
-func New(provider llm.Provider, definitions Definitions, executor Executor, model string, logger *slog.Logger) (*Agent, error) {
+func New(provider llm.Provider, definitions Definitions, executor Executor, model string, logger *slog.Logger, opts ...Option) (*Agent, error) {
 	if provider == nil || definitions == nil || executor == nil || strings.TrimSpace(model) == "" || logger == nil {
 		return nil, errors.New("agent requires a provider, tool definitions, executor, model, and logger")
 	}
-	return &Agent{provider, definitions, executor, model, logger}, nil
+	a := &Agent{provider: provider, definitions: definitions, executor: executor, model: model, logger: logger}
+	for _, option := range opts {
+		option(a)
+	}
+	return a, nil
 }
 
 // Run returns the final assistant response or an execution error.
@@ -70,15 +88,26 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message string, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, RunTimeout)
 	defer cancel()
-	messages := make([]llm.Message, len(history), len(history)+1)
-	copy(messages, history)
-	messages = append(messages, llm.Message{Role: llm.RoleUser, Content: message})
-	req := llm.Request{Model: a.model, Messages: messages, Tools: a.definitions.Definitions()}
+	active := []llm.Message{{Role: llm.RoleUser, Content: message}}
+	definitions := a.definitions.Definitions()
 	remainingCalls := MaxToolCalls
 	for iteration := 1; iteration <= MaxProviderRequests; iteration++ {
 		if err := ctx.Err(); err != nil {
 			return llm.Response{}, err
 		}
+		var messages []llm.Message
+		if a.selector != nil {
+			var err error
+			messages, err = a.selector.Select(ctx, a.model, definitions, history, active)
+			if err != nil {
+				return llm.Response{}, err
+			}
+		} else {
+			messages = make([]llm.Message, 0, len(history)+len(active))
+			messages = append(messages, history...)
+			messages = append(messages, active...)
+		}
+		req := llm.Request{Model: a.model, Messages: messages, Tools: definitions}
 		start := time.Now()
 		response, err := a.provider.Complete(ctx, req)
 		a.logger.DebugContext(ctx, "model request completed", "iteration", iteration, "duration", time.Since(start), "success", err == nil)
@@ -94,7 +123,7 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message string, 
 		}
 		if len(assistant.ToolCalls) == 0 {
 			if turn != nil {
-				*turn = append(req.Messages[len(history):], assistant)
+				*turn = append(active, assistant)
 			}
 			return response, nil
 		}
@@ -108,7 +137,7 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message string, 
 			return llm.Response{}, err
 		}
 		remainingCalls -= len(assistant.ToolCalls)
-		req.Messages = append(req.Messages, assistant)
+		active = append(active, assistant)
 		for _, call := range assistant.ToolCalls {
 			if err := ctx.Err(); err != nil {
 				return llm.Response{}, err
@@ -120,7 +149,7 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message string, 
 					return llm.Response{}, err
 				}
 			}
-			req.Messages = append(req.Messages, llm.Message{Role: llm.RoleTool, ToolCallID: call.ID, ToolName: call.Name, Content: result})
+			active = append(active, llm.Message{Role: llm.RoleTool, ToolCallID: call.ID, ToolName: call.Name, Content: result})
 		}
 	}
 	return llm.Response{}, ErrLimit

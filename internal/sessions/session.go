@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"regexp"
-	"strings"
 	"time"
 
 	"boba/internal/llm"
@@ -57,19 +56,8 @@ func ValidateHistory(messages []llm.Message) error {
 	if len(messages) > MaxMessages {
 		return ErrLimit
 	}
-	i := 0
-	for i < len(messages) && messages[i].Role == llm.RoleSystem {
-		if !plain(messages[i]) {
-			return ErrCorrupt
-		}
-		i++
-	}
-	for i < len(messages) {
-		next, err := consumeTurn(messages, i)
-		if err != nil {
-			return err
-		}
-		i = next
+	if _, _, err := llm.CompletedTurns(messages); err != nil {
+		return ErrCorrupt
 	}
 	return nil
 }
@@ -79,49 +67,8 @@ func ValidateTurn(messages []llm.Message) error {
 	if len(messages) > MaxMessages {
 		return ErrLimit
 	}
-	next, err := consumeTurn(messages, 0)
-	if err != nil {
-		return err
-	}
-	if next != len(messages) {
+	if err := llm.ValidateCompletedTurn(messages); err != nil {
 		return ErrCorrupt
 	}
 	return nil
-}
-
-func plain(m llm.Message) bool {
-	return strings.TrimSpace(m.Content) != "" && len(m.ToolCalls) == 0 && m.ToolCallID == "" && m.ToolName == ""
-}
-
-func consumeTurn(messages []llm.Message, at int) (int, error) {
-	if at >= len(messages) || messages[at].Role != llm.RoleUser || !plain(messages[at]) {
-		return 0, ErrCorrupt
-	}
-	at++
-	for at < len(messages) {
-		m := messages[at]
-		at++
-		if m.Role != llm.RoleAssistant || m.ToolCallID != "" || m.ToolName != "" {
-			return 0, ErrCorrupt
-		}
-		if len(m.ToolCalls) == 0 {
-			if !plain(m) {
-				return 0, ErrCorrupt
-			}
-			return at, nil
-		}
-		ids := make(map[string]bool, len(m.ToolCalls))
-		for _, call := range m.ToolCalls {
-			if at >= len(messages) || strings.TrimSpace(call.ID) == "" || strings.TrimSpace(call.Name) == "" || ids[call.ID] {
-				return 0, ErrCorrupt
-			}
-			ids[call.ID] = true
-			result := messages[at]
-			at++
-			if result.Role != llm.RoleTool || result.ToolCallID != call.ID || result.ToolName != call.Name || len(result.ToolCalls) != 0 {
-				return 0, ErrCorrupt
-			}
-		}
-	}
-	return 0, ErrCorrupt
 }

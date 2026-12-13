@@ -21,6 +21,7 @@ type Config struct {
 	Workspace   Workspace           `yaml:"workspace,omitempty"`
 	Permissions *permissions.Config `yaml:"-"`
 	Storage     Storage             `yaml:"storage,omitempty"`
+	Context     *Context            `yaml:"-"`
 }
 
 // Workspace controls explicit access to local project data.
@@ -131,6 +132,7 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 		wire := struct {
 			Config      `yaml:",inline"`
 			Permissions yaml.Node `yaml:"permissions"`
+			Context     yaml.Node `yaml:"context"`
 		}{Config: cfg}
 		if err := decoder.Decode(&wire); err != nil && !errors.Is(err, io.EOF) {
 			// YAML errors can quote values. Keep file contents out of diagnostics.
@@ -142,6 +144,10 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 		}
 		cfg = wire.Config
 		cfg.Permissions, err = loadPermissions(wire.Permissions)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.Context, err = loadContext(wire.Context)
 		if err != nil {
 			return Config{}, err
 		}
@@ -180,6 +186,11 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 }
 
 func (c Config) Validate() error {
+	if c.Context != nil {
+		if err := c.Context.validate(); err != nil {
+			return err
+		}
+	}
 	if c.Storage.Path != "" {
 		if err := validateStoragePath(c.Storage.Path); err != nil {
 			return err
