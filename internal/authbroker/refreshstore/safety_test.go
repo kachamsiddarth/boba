@@ -31,6 +31,7 @@ func TestRestorePermanentlyFencesBothBranches(t *testing.T) {
 	activate(t, s, c, now)
 	activate(t, s, other, now)
 	request := rotation(t, s, c, authproto.Random(), 0, now)
+	closeRequest := terminalRequest(t, s, request, now)
 	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, snapshot); err != nil {
 		t.Fatal(err)
 	}
@@ -48,6 +49,9 @@ func TestRestorePermanentlyFencesBothBranches(t *testing.T) {
 	}
 	if err := s.Commit(ctx, inFlight, sealed); !errors.Is(err, ErrFenced) {
 		t.Fatalf("existing worker was not fenced from commit: %v", err)
+	}
+	if got, err := s.Terminal(ctx, closeRequest); !errors.Is(err, ErrFenced) || got.Reason != "" {
+		t.Fatalf("fenced store produced terminal proof: %v", err)
 	}
 	if reopened, err := OpenLocal(ctx, path, pathToAuthority); !errors.Is(err, ErrFenced) || reopened != nil {
 		t.Fatalf("matching branch cleared the fence after restart: %v", err)

@@ -87,8 +87,19 @@ func activate(t *testing.T, s Store, c Registration, now int64) {
 
 func rotation(t *testing.T, s Store, c Registration, id string, gen uint64, now int64) Rotate {
 	t.Helper()
+	recipient := [32]byte{9}
+	lease, err := s.IssueLease(context.Background(), LeaseRequest{
+		Proof: proof(t, s, scope(c, id, gen, LeaseAction), now), AccountID: c.AccountID, Origin: c.Origin, Recipient: recipient,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := lease.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
 	return Rotate{Proof: proof(t, s, scope(c, id, gen, RotateAction), now), Fingerprint: c.Fingerprint,
-		SenderKeyID: authproto.Random(), Recipient: sha256.Sum256([]byte("fixture-recipient"))}
+		LeaseRef: LeaseRef{LeaseID: lease.LeaseID, LeaseDigest: digest}, SenderKeyID: authproto.Random(), Recipient: recipient}
 }
 
 func TestConcurrentClaimsAcrossLocalInstances(t *testing.T) {
@@ -133,12 +144,23 @@ func TestConcurrentClaimsAcrossLocalInstances(t *testing.T) {
 	}
 	other := fixture(t, "other")
 	activate(t, b, other, now)
-	for _, duplicate := range []Rotate{
-		rotation(t, b, other, winner.request.OperationID, 0, now),
-		rotation(t, a, c, winner.request.OperationID, 1, now),
+	for _, altered := range []Scope{
+		scope(other, winner.request.OperationID, 0, RotateAction),
+		scope(c, winner.request.OperationID, 1, RotateAction),
 	} {
+		duplicate := winner.request
+		duplicate.Proof = proof(t, b, altered, now)
 		if result, err := b.Claim(ctx, duplicate); !errors.Is(err, ErrConflict) || result.Permit != nil {
 			t.Fatalf("duplicate operation ID was admitted: %v", err)
+		}
+		altered.Action = LeaseAction
+		registration := c
+		if altered.ConnectionID == other.ConnectionID {
+			registration = other
+		}
+		if _, err := b.IssueLease(ctx, LeaseRequest{Proof: proof(t, b, altered, now),
+			Origin: registration.Origin, AccountID: registration.AccountID, Recipient: duplicate.Recipient}); !errors.Is(err, ErrConflict) {
+			t.Fatalf("duplicate lease tuple was admitted: %v", err)
 		}
 	}
 }

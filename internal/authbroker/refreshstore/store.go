@@ -45,6 +45,8 @@ const (
 	RotateAction   Action = "rotate"
 	RecoverAction  Action = "recover"
 	AckAction      Action = "ack"
+	LeaseAction    Action = "lease"
+	TerminalAction Action = "terminal"
 )
 
 // Digest is a SHA-256 receipt digest or a broker-keyed refresh-token fingerprint.
@@ -101,6 +103,7 @@ type Proof struct {
 
 type Rotate struct {
 	Proof
+	LeaseRef
 	Fingerprint Digest
 	SenderKeyID string
 	Recipient   [32]byte
@@ -146,10 +149,9 @@ type SealedResult struct {
 }
 
 type Store interface {
+	LeaseStore
 	Register(context.Context, Registration) error
-	Connection(context.Context, ConnectionID) (Connection, error)
 	IssueChallenge(context.Context, ChallengeRequest) (Challenge, error)
-	Challenge(context.Context, Scope, string) (Challenge, error)
 	Activate(context.Context, Proof, Digest) error
 	Claim(context.Context, Rotate) (Claim, error)
 	// Dispatch invokes send at most once per permit under the authority guard.

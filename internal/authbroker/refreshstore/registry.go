@@ -90,6 +90,8 @@ func allows(c connectionRow, scope Scope) bool {
 		return (c.Status == EnrollmentPending || c.activated) && scope.Generation == 0 && scope.OperationID == c.EnrollmentID
 	case RotateAction:
 		return c.Status == Active
+	case LeaseAction, TerminalAction:
+		return c.Status != EnrollmentPending && c.activated
 	default:
 		return c.Status != EnrollmentPending
 	}

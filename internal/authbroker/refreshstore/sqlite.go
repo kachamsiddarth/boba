@@ -64,7 +64,13 @@ func OpenLocal(ctx context.Context, path, authority string) (*Local, error) {
 	if err != nil {
 		return nil, safe(ctx, err)
 	}
-	if err := s.guard(ctx, false, func(*sql.Tx, int64) error { return nil }); err != nil {
+	if err := s.guard(ctx, false, func(tx *sql.Tx, _ int64) error {
+		var version int
+		if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 1 {
+			return ErrUnavailable
+		}
+		return nil
+	}); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
@@ -240,7 +246,7 @@ func validScope(scope Scope) bool {
 		return false
 	}
 	switch scope.Action {
-	case ActivateAction, RotateAction, RecoverAction, AckAction:
+	case ActivateAction, RotateAction, RecoverAction, AckAction, LeaseAction, TerminalAction:
 		return true
 	default:
 		return false

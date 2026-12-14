@@ -9,26 +9,27 @@ import (
 	"time"
 
 	"boba/internal/authproto"
+	"boba/internal/authproto/recovery"
 )
 
 const (
-	dispatchLifetime = 30
-	recoveryLifetime = 24 * 60 * 60
+	dispatchLifetime = authproto.RefreshDispatchSeconds
+	recoveryLifetime = authproto.RefreshRecoverySeconds
 )
 
 type operationRow struct {
 	Operation
 	app, connection, generation, owner, sender string
 	recipient, fingerprint, receipt            []byte
-	started                                    bool
+	started, hasPayload                        bool
 }
 
 func readOperation(ctx context.Context, tx *sql.Tx, id string) (operationRow, bool, error) {
 	var row operationRow
 	err := tx.QueryRowContext(ctx, `SELECT app,connection,generation,state,owner,dispatch_until,sender_key,
-        recipient,fingerprint,recovery_expires,receipt,started FROM operations WHERE id=?`, id).Scan(
+        recipient,fingerprint,recovery_expires,receipt,started,ciphertext IS NOT NULL FROM operations WHERE id=?`, id).Scan(
 		&row.app, &row.connection, &row.generation, &row.State, &row.owner, &row.DispatchUntil,
-		&row.sender, &row.recipient, &row.fingerprint, &row.RecoveryExpires, &row.receipt, &row.started)
+		&row.sender, &row.recipient, &row.fingerprint, &row.RecoveryExpires, &row.receipt, &row.started, &row.hasPayload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return operationRow{}, false, nil
 	}
@@ -52,16 +53,28 @@ func (row operationRow) at(now int64) Operation {
 
 func (s *Local) Claim(ctx context.Context, req Rotate) (Claim, error) {
 	if !validScope(req.Scope) || req.Action != RotateAction || req.Generation == math.MaxUint64 ||
-		req.Fingerprint == (Digest{}) || req.Recipient == ([32]byte{}) || !authproto.Valid(req.SenderKeyID) {
+		req.Fingerprint == (Digest{}) || !req.LeaseRef.valid() || !authproto.Valid(req.SenderKeyID) {
+		return Claim{}, ErrInvalid
+	}
+	recipientID, err := recovery.SenderKeyID(req.Recipient[:])
+	if err != nil {
 		return Claim{}, ErrInvalid
 	}
 	var out Claim
-	err := s.transaction(ctx, func(tx *sql.Tx, now int64) error {
+	var expired bool
+	err = s.transaction(ctx, func(tx *sql.Tx, now int64) error {
 		c, err := readConnection(ctx, tx, req.ConnectionID, now)
 		if err != nil {
 			return err
 		}
 		if !allows(c, req.Scope) {
+			return ErrConflict
+		}
+		lease, found, err := readLease(ctx, tx, req.OperationID)
+		if err != nil {
+			return err
+		}
+		if !found || lease.closed || !lease.matches(c, req.Scope, req.LeaseRef) || lease.RecipientKeyID != recipientID {
 			return ErrConflict
 		}
 		row, found, err := readOperation(ctx, tx, req.OperationID)
@@ -84,8 +97,16 @@ func (s *Local) Claim(ctx context.Context, req Rotate) (Claim, error) {
 			subtle.ConstantTimeCompare(c.fingerprint, req.Fingerprint[:]) != 1 {
 			return ErrConflict
 		}
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(?,unixepoch())`, s.clockOverride()).Scan(&now); err != nil {
+			return err
+		}
 		if err := consume(ctx, tx, req.Proof, now); err != nil {
 			return err
+		}
+		if now >= lease.claimBefore {
+			expired = true
+			result, err := tx.ExecContext(ctx, `UPDATE leases SET closed=1 WHERE operation=? AND closed=0`, req.OperationID)
+			return one(result, err, ErrConflict)
 		}
 		owner := authproto.Random()
 		until := now + dispatchLifetime
@@ -102,6 +123,9 @@ func (s *Local) Claim(ctx context.Context, req Rotate) (Claim, error) {
 	})
 	if err != nil {
 		return Claim{}, err
+	}
+	if expired {
+		return Claim{}, ErrConflict
 	}
 	return out, nil
 }
@@ -176,8 +200,11 @@ func (s *Local) PrepareSeal(ctx context.Context, permit Permit) (int64, error) {
 		}
 		clock := s.clockOverride()
 		args := append([]any{clock, recoveryLifetime}, dispatchArgs(permit, clock)...)
+		args = append(args, clock, recoveryLifetime)
 		err := tx.QueryRowContext(ctx, `UPDATE operations SET recovery_expires=CASE WHEN recovery_expires=0
             THEN COALESCE(?,unixepoch())+? ELSE recovery_expires END`+dispatchCondition+` AND started=1
+			AND (CASE WHEN recovery_expires=0 THEN COALESCE(?,unixepoch())+? ELSE recovery_expires END)
+				<= (SELECT max_recovery_expires FROM leases WHERE operation=operations.id AND closed=0)
             RETURNING recovery_expires`, args...).Scan(&expiry)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrConflict
@@ -217,7 +244,8 @@ func (s *Local) Commit(ctx context.Context, permit Permit, sealed SealedResult) 
 		args := append([]any{sealed.Receipt[:], sealed.EncapsulatedKey[:], sealed.Ciphertext}, dispatchArgs(permit, clock)...)
 		args = append(args, sealed.RecoveryExpires, clock)
 		result, err = tx.ExecContext(ctx, `UPDATE operations SET state='committed',receipt=?,encapsulated_key=?,ciphertext=?`+
-			dispatchCondition+` AND started=1 AND recovery_expires=? AND recovery_expires>COALESCE(?,unixepoch())`, args...)
+			dispatchCondition+` AND started=1 AND recovery_expires=? AND recovery_expires>COALESCE(?,unixepoch())
+				AND recovery_expires <= (SELECT max_recovery_expires FROM leases WHERE operation=operations.id AND closed=0)`, args...)
 		return one(result, err, ErrConflict)
 	})
 }
@@ -285,6 +313,13 @@ func (s *Local) Recover(ctx context.Context, proof Proof) (Recovery, error) {
 			if !row.matches(proof.Scope) {
 				return ErrConflict
 			}
+			lease, exists, err := readLease(ctx, tx, proof.OperationID)
+			if err != nil {
+				return err
+			}
+			if !exists || lease.closed || row.RecoveryExpires > lease.maxExpiry {
+				return ErrConflict
+			}
 			out.Operation, err = persistExpiry(ctx, tx, proof.Scope, row, now)
 			if err != nil {
 				return err
@@ -333,7 +368,8 @@ func (s *Local) recoverPayload(ctx context.Context, tx *sql.Tx, id, sender strin
 	payload := RecoveryPayload{SenderKeyID: sender}
 	var enc []byte
 	err := tx.QueryRowContext(ctx, `SELECT encapsulated_key,ciphertext FROM operations WHERE id=? AND
-        state IN ('committed','acknowledged') AND ciphertext IS NOT NULL AND recovery_expires>COALESCE(?,unixepoch())`,
+        state IN ('committed','acknowledged') AND ciphertext IS NOT NULL AND recovery_expires>COALESCE(?,unixepoch())
+		AND recovery_expires <= (SELECT max_recovery_expires FROM leases WHERE operation=operations.id AND closed=0)`,
 		id, s.clockOverride()).Scan(&enc, &payload.Ciphertext)
 	if errors.Is(err, sql.ErrNoRows) {
 		// The final eligibility read can cross the deadline after the earlier
@@ -420,6 +456,8 @@ func (s *Local) Cleanup(ctx context.Context) error {
 		for _, query := range []string{
 			`DELETE FROM challenge_replays WHERE expires<=?`,
 			`DELETE FROM challenges WHERE expires<=?`,
+			`UPDATE leases SET closed=1 WHERE closed=0 AND claim_before<=?
+				AND NOT EXISTS (SELECT 1 FROM operations WHERE id=leases.operation)`,
 			`UPDATE operations SET state='uncertain' WHERE state='dispatch_recorded' AND dispatch_until<=?`,
 			`UPDATE connections SET status='inactive' WHERE status='enrollment_pending' AND enrollment_expires<=?`,
 			`UPDATE operations SET state=CASE WHEN state='committed' THEN 'payload_expired' ELSE state END,

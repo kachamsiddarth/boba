@@ -49,12 +49,24 @@ CREATE TABLE challenges (
     key_id TEXT NOT NULL,
     operation TEXT NOT NULL,
     generation TEXT NOT NULL,
-    action TEXT NOT NULL CHECK (action IN ('activate_enrollment', 'rotate', 'recover', 'ack')),
+    action TEXT NOT NULL CHECK (action IN ('activate_enrollment', 'rotate', 'recover', 'ack', 'lease', 'terminal')),
     issued INTEGER NOT NULL,
     expires INTEGER NOT NULL,
     FOREIGN KEY (app, connection) REFERENCES connections (app, id)
 );
 CREATE INDEX challenges_expiry ON challenges (expires);
+
+CREATE TABLE leases (
+    operation TEXT PRIMARY KEY NOT NULL,
+    lease_id TEXT UNIQUE NOT NULL,
+    app TEXT NOT NULL,
+    connection TEXT NOT NULL,
+    claim_before INTEGER NOT NULL,
+    max_recovery_expires INTEGER NOT NULL CHECK (max_recovery_expires > claim_before),
+    closed INTEGER NOT NULL DEFAULT 0 CHECK (closed IN (0, 1)),
+    body BLOB NOT NULL,
+    FOREIGN KEY (app, connection) REFERENCES connections (app, id)
+);
 
 CREATE TABLE operations (
     id TEXT PRIMARY KEY NOT NULL,
@@ -73,7 +85,9 @@ CREATE TABLE operations (
     encapsulated_key BLOB CHECK (length(encapsulated_key) = 32),
     ciphertext BLOB CHECK (length(ciphertext) BETWEEN 17 AND 4096),
     UNIQUE (app, connection, generation),
+    FOREIGN KEY (id) REFERENCES leases (operation),
     FOREIGN KEY (app, connection) REFERENCES connections (app, id)
 );
 CREATE INDEX operations_dispatch ON operations (state, dispatch_until);
 CREATE INDEX operations_recovery ON operations (recovery_expires) WHERE ciphertext IS NOT NULL;
+PRAGMA user_version = 1;
