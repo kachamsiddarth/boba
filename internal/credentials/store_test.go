@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"boba/internal/authproto"
 )
 
 type memoryVault struct {
@@ -107,6 +109,41 @@ func setupProfile(t *testing.T, store *Store, id ProfileID) Profile {
 }
 
 var fixtureID = ProfileID{"github", "github.com/project-app", "default"}
+
+func TestEnrollmentConnectPreservesAnotherConnection(t *testing.T) {
+	ctx := context.Background()
+	s, _, keys := testStore()
+	original := setupProfile(t, s, fixtureID)
+	for _, account := range []string{original.AccountID, "789"} {
+		err := s.ConnectProfile(ctx, func(key SigningKey) (ProfileID, Profile, error) {
+			pub, err := key.PublicKey(ctx)
+			if err != nil {
+				return ProfileID{}, Profile{}, err
+			}
+			public, err := authproto.NewPublicKey(pub)
+			if err != nil {
+				return ProfileID{}, Profile{}, err
+			}
+			p := original
+			p.AccountID, p.ConnectionID, p.Generation = account, authproto.Random(), 0
+			p.Enrollment = &Enrollment{AppID: "project-app", KeyID: public.ID(), EnrollmentGrant: authproto.EnrollmentGrant{
+				Origin: "https://broker.example", Receipt: authproto.Random(), ID: authproto.Random(),
+				ProtocolKey: authproto.Random(), Expires: 2_000_000_000}}
+			return fixtureID, p, nil
+		})
+		want := ErrConnectionMismatch
+		if account != original.AccountID {
+			want = ErrAccountMismatch
+		}
+		if !errors.Is(err, want) {
+			t.Fatalf("accepted a replacement connection: %v", err)
+		}
+		if current, err := s.Read(ctx, fixtureID); err != nil || current.ConnectionID != original.ConnectionID ||
+			current.SigningKey != original.SigningKey || current.Enrollment != nil || len(keys) != 1 {
+			t.Fatal("existing credential profile changed")
+		}
+	}
+}
 
 func TestConnectProfileCommitsBoundKeyOrPreservesExisting(t *testing.T) {
 	ctx := context.Background()

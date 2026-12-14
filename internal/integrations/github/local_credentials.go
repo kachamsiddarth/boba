@@ -10,8 +10,9 @@ import (
 )
 
 var (
-	errClientID = errors.New("this build has no project GitHub App identity; use a configured release or set integrations.github.client_id for a development App")
-	errExpired  = errors.New("GitHub access token expired")
+	errClientID          = errors.New("this build has no project GitHub App identity; use a configured release or set integrations.github.client_id for a development App")
+	errExpired           = errors.New("GitHub access token expired")
+	errEnrollmentPending = errors.New("GitHub enrollment has not been confirmed")
 )
 
 const Reconnect = "run boba integrations github connect with the same configuration and profile"
@@ -81,6 +82,14 @@ func (c *LocalCredentials) read(ctx context.Context, id credentials.ProfileID) (
 		profile.AccessToken == profile.RefreshToken || profile.AccessExpires.IsZero() || profile.RefreshExpires.IsZero() || profile.Pending != nil {
 		return credentials.Profile{}, credentials.ErrCorrupt
 	}
+	if e := profile.Enrollment; e != nil {
+		if !e.Valid() || authproto.GitHubRegistration(e.AppID) != id.Registration {
+			return credentials.Profile{}, credentials.ErrCorrupt
+		}
+		if !e.Active {
+			return credentials.Profile{}, errEnrollmentPending
+		}
+	}
 	if !time.Now().Before(profile.AccessExpires) {
 		return profile, errExpired
 	}
@@ -121,6 +130,8 @@ func CredentialDiagnostic(err error) string {
 		return "the profile signing key is missing; " + Reconnect
 	case errors.Is(err, errExpired):
 		return errExpired.Error() + "; " + Reconnect
+	case errors.Is(err, errEnrollmentPending):
+		return "GitHub enrollment is pending; resume activation with the same broker and profile"
 	default:
 		return "the configured credential profile could not be resolved; " + Reconnect
 	}

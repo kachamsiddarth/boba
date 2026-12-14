@@ -76,7 +76,9 @@ func (s *Local) Activate(ctx context.Context, proof Proof, receipt Digest) error
 			return err
 		}
 		result, err := tx.ExecContext(ctx, `UPDATE connections SET status='active', activated=1
-            WHERE app=? AND id=? AND status='enrollment_pending'`, c.ClientID, c.ID)
+            WHERE app=? AND id=? AND status='enrollment_pending'
+			AND enrollment_expires>COALESCE(?,unixepoch()) AND refresh_expires>COALESCE(?,unixepoch())`,
+			c.ClientID, c.ID, s.clockOverride(), s.clockOverride())
 		return one(result, err, ErrConflict)
 	})
 }

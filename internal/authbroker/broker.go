@@ -21,6 +21,7 @@ type Broker struct {
 	now           func() time.Time
 	cloudflareDev bool
 	github        *githubIssuer
+	enrollment    *Enrollment
 }
 
 func New(origin string) (*Broker, error) {
@@ -209,7 +210,7 @@ func (b *Broker) finish(w http.ResponseWriter, r *http.Request, id string, cance
 	}
 	result := authproto.Result{Status: "redeemed"}
 	var codeBox []byte
-	var keyID string
+	var signingKey authproto.PublicKey
 	if !b.mutation(w, selector{id: id}, func(tx *transaction) error {
 		now := b.now()
 		if tx.Phase == cancelled || tx.Phase == redeemed || !authproto.Match(tx.RedeemHash, authproto.Commitment(claim.Secret)) {
@@ -238,7 +239,7 @@ func (b *Broker) finish(w http.ResponseWriter, r *http.Request, id string, cance
 		} else if tx.AuthorizationFailed {
 			result.Status = "authorization_error"
 		} else if b.github != nil {
-			codeBox, keyID = tx.CodeBox, tx.Key.ID()
+			codeBox, signingKey = tx.CodeBox, tx.Key
 		}
 		tx.finish(redeemed)
 		return nil
@@ -251,7 +252,7 @@ func (b *Broker) finish(w http.ResponseWriter, r *http.Request, id string, cance
 		ctx, done := context.WithTimeout(r.Context(), 5*time.Second)
 		defer done()
 		grant, err := b.github.exchange(ctx, id, codeBox, claim.Verifier, b.now())
-		grant.KeyID = keyID
+		grant.KeyID = signingKey.ID()
 		switch {
 		case errors.Is(err, errGitHubUnavailable):
 			result.Status = "exchange_unavailable"
@@ -261,6 +262,25 @@ func (b *Broker) finish(w http.ResponseWriter, r *http.Request, id string, cance
 			result.Status = "exchange_invalid_response"
 		default:
 			result.Status, result.Grant = "connected", &grant
+			if b.enrollment != nil {
+				if err := b.enrollment.register(ctx, &grant, signingKey); err != nil {
+					fail(w, http.StatusServiceUnavailable)
+					return
+				}
+				response, err := b.enrollment.response(ctx, result, body, r.URL.Path, authproto.EnrollmentGrantTag)
+				if err != nil {
+					fail(w, http.StatusServiceUnavailable)
+					return
+				}
+				defer clear(response.Body)
+				for name, values := range response.Header {
+					w.Header()[name] = values
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(response.Body)
+				return
+			}
 		}
 		if r.Context().Err() != nil {
 			return

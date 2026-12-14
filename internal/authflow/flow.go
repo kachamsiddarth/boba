@@ -27,8 +27,9 @@ var (
 )
 
 type Client struct {
-	origin string
-	http   *http.Client
+	origin         string
+	http           *http.Client
+	enrollmentHTTP *http.Client
 }
 
 // NewClient requires an explicitly selected, TLS-validated broker origin.
@@ -54,7 +55,21 @@ type ProfileConnector interface {
 
 // ConnectGitHub reports the account only after its complete profile commits.
 func (c *Client) ConnectGitHub(ctx context.Context, store ProfileConnector, profileName, clientID string, launch func(context.Context, string) error) (string, error) {
+	id := credentials.ProfileID{Service: "github", Registration: authproto.GitHubRegistration(clientID), Name: profileName}
+	var enrolled enrollmentProfiles
+	if c.enrollmentHTTP != nil {
+		var ok bool
+		enrolled, ok = store.(enrollmentProfiles)
+		if !ok || !authproto.ValidGitHubClientID(clientID) {
+			return "", ErrEnrollment
+		}
+		login, err := c.ResumeEnrollment(ctx, enrolled, id)
+		if !errors.Is(err, credentials.ErrNotFound) {
+			return login, err
+		}
+	}
 	var login string
+	var expected credentials.Profile
 	err := store.ConnectProfile(ctx, func(key credentials.SigningKey) (credentials.ProfileID, credentials.Profile, error) {
 		var grant authproto.GitHubGrant
 		err := c.handoff(ctx, key, launch, func(value authproto.GitHubGrant) { grant = value })
@@ -64,13 +79,29 @@ func (c *Client) ConnectGitHub(ctx context.Context, store ProfileConnector, prof
 		if clientID != "" && grant.ClientID != clientID {
 			return credentials.ProfileID{}, credentials.Profile{}, errors.New("the broker used a different GitHub App than the selected application")
 		}
+		if (grant.Enrollment != nil) != (enrolled != nil) {
+			return credentials.ProfileID{}, credentials.Profile{}, ErrEnrollment
+		}
 		login = grant.Login
-		return credentials.ProfileID{Service: "github", Registration: authproto.GitHubRegistration(grant.ClientID), Name: profileName}, credentials.Profile{
+		expected = credentials.Profile{
 			AccountID: grant.AccountID, AccountLogin: grant.Login, ConnectionID: grant.ConnectionID, Generation: grant.Generation,
+			SigningKey:  key.Reference(),
 			AccessToken: grant.AccessToken, RefreshToken: grant.RefreshToken, AccessExpires: time.Unix(grant.AccessExpires, 0),
 			RefreshExpires: time.Unix(grant.RefreshExpires, 0),
-		}, nil
+		}
+		if grant.Enrollment != nil {
+			expected.Enrollment = &credentials.Enrollment{EnrollmentGrant: *grant.Enrollment, AppID: grant.ClientID, KeyID: grant.KeyID}
+		}
+		id.Registration = authproto.GitHubRegistration(grant.ClientID)
+		return id, expected, nil
 	})
+	if enrolled != nil && expected.Enrollment != nil && (err == nil || errors.Is(err, credentials.ErrVaultUnavailable) || errors.Is(err, credentials.ErrLockUnavailable)) {
+		account, reconcileErr := c.resumeEnrollment(ctx, enrolled, id, &expected)
+		if err != nil && errors.Is(reconcileErr, credentials.ErrNotFound) {
+			return "", err
+		}
+		return account, reconcileErr
+	}
 	if err != nil {
 		return "", err
 	}
@@ -239,13 +270,26 @@ func (c *Client) signedOperation(ctx context.Context, id, operation, secret stri
 		return authproto.Result{}, err
 	}
 	var result authproto.Result
-	err := c.post(ctx, path+"/"+operation, input, func(r *http.Request, data []byte) error {
+	err := c.postVerified(ctx, c.http, path+"/"+operation, input, func(r *http.Request, data []byte) error {
 		return authproto.Sign(r, data, signer, key, nonce)
-	}, &result)
+	}, &result, func(r *http.Response, raw, request []byte) bool {
+		if result.Grant == nil || result.Grant.Enrollment == nil {
+			return true
+		}
+		meta := result.Grant.Enrollment
+		return operation == "redeem" && meta.Valid() && meta.Origin == c.origin && time.Now().Unix() < meta.Expires &&
+			authproto.VerifyLeaseResponse(meta.PublicKey(), r.StatusCode, r.Header, raw, request,
+				c.origin+path+"/"+operation, authproto.EnrollmentGrantTag, time.Now().Unix())
+	})
 	return result, err
 }
 
 func (c *Client) post(ctx context.Context, path string, input any, sign func(*http.Request, []byte) error, result any) error {
+	return c.postVerified(ctx, c.http, path, input, sign, result, nil)
+}
+
+func (c *Client) postVerified(ctx context.Context, client *http.Client, path string, input any, sign func(*http.Request, []byte) error,
+	result any, verify func(*http.Response, []byte, []byte) bool) error {
 	data, err := json.Marshal(input)
 	if err != nil {
 		return ErrBroker
@@ -262,7 +306,7 @@ func (c *Client) post(ctx context.Context, path string, input any, sign func(*ht
 		}
 	}
 	// There are no application retries and no cross-origin redirects.
-	response, err := c.http.Do(req)
+	response, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -287,7 +331,7 @@ func (c *Client) post(ctx context.Context, path string, input any, sign func(*ht
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, authproto.MaxJSON+1))
 	defer clear(raw)
-	if err != nil || len(raw) > authproto.MaxJSON || authproto.Decode(raw, result) != nil {
+	if err != nil || len(raw) > authproto.MaxJSON || authproto.Decode(raw, result) != nil || (verify != nil && !verify(response, raw, data)) {
 		return ErrBroker
 	}
 	return nil

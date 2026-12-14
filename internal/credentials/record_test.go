@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"boba/internal/authproto"
 )
 
 func sampleProfile() Profile {
@@ -55,6 +57,49 @@ func TestCredentialRecord(t *testing.T) {
 		if _, err := decodeProfile(blob); !errors.Is(err, ErrCorrupt) {
 			t.Fatal("unknown record version was accepted")
 		}
+	}
+}
+
+func TestEnrollmentCredentialRecord(t *testing.T) {
+	p := sampleProfile()
+	p.ConnectionID, p.Generation = authproto.Random(), 0
+	p.Enrollment = &Enrollment{AppID: "fixture-app", KeyID: authproto.Random(), EnrollmentGrant: authproto.EnrollmentGrant{
+		Origin: "https://broker.example", ID: authproto.Random(), Receipt: authproto.Random(), Expires: 2_000_000_000,
+		ProtocolKey: authproto.Random()}}
+	for _, active := range []bool{false, true} {
+		p.Enrollment.Active = active
+		blob, err := encodeProfile(p)
+		if err != nil || blob[4] != 2 {
+			t.Fatalf("enrollment codec did not write v2: %v", err)
+		}
+		got, err := decodeProfile(blob)
+		if err != nil || !reflect.DeepEqual(got, p) {
+			t.Fatal("enrollment record did not round trip")
+		}
+		for size := range len(blob) {
+			if _, err := decodeProfile(blob[:size]); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("accepted truncated v2 at length %d", size)
+			}
+		}
+		blob[len(blob)-1] = 2
+		if _, err := decodeProfile(blob); !errors.Is(err, ErrCorrupt) {
+			t.Fatal("accepted invalid activation flag")
+		}
+	}
+	var log bytes.Buffer
+	slog.New(slog.NewJSONHandler(&log, nil)).Info("record", "profile", p, "grant", p.Enrollment.EnrollmentGrant)
+	if strings.Contains(log.String(), p.Enrollment.Receipt) || strings.Contains(log.String(), p.AccessToken) {
+		t.Fatal("credential material was logged")
+	}
+	p.Enrollment.Active = false
+	p.Generation = 1
+	if _, err := encodeProfile(p); !errors.Is(err, ErrInvalidProfile) {
+		t.Fatal("accepted pending enrollment outside generation zero")
+	}
+	p.Generation = 0
+	p.Enrollment.Receipt = ""
+	if _, err := encodeProfile(p); !errors.Is(err, ErrInvalidProfile) {
+		t.Fatal("accepted a missing activation receipt")
 	}
 }
 

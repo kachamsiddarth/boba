@@ -7,18 +7,21 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+
+	"boba/internal/authproto"
 )
 
 var (
-	ErrNotFound         = errors.New("credential profile was not found")
-	ErrKeyNotFound      = errors.New("signing key was not found; reconnect the profile")
-	ErrVaultUnavailable = errors.New("Windows Credential Manager is unavailable")
-	ErrKeyUnavailable   = errors.New("Windows CNG signing-key storage is unavailable")
-	ErrLockUnavailable  = errors.New("could not lock the local credential profile")
-	ErrUpdateAborted    = errors.New("credential profile update was aborted")
-	ErrKeyCleanup       = errors.New("could not confirm cleanup of an uncommitted signing key")
-	ErrUnsupported      = errors.New("secure authentication storage requires Windows Credential Manager and CNG")
-	ErrAccountMismatch  = errors.New("credential profile belongs to a different account; select a different profile")
+	ErrNotFound           = errors.New("credential profile was not found")
+	ErrKeyNotFound        = errors.New("signing key was not found; reconnect the profile")
+	ErrVaultUnavailable   = errors.New("Windows Credential Manager is unavailable")
+	ErrKeyUnavailable     = errors.New("Windows CNG signing-key storage is unavailable")
+	ErrLockUnavailable    = errors.New("could not lock the local credential profile")
+	ErrUpdateAborted      = errors.New("credential profile update was aborted")
+	ErrKeyCleanup         = errors.New("could not confirm cleanup of an uncommitted signing key")
+	ErrUnsupported        = errors.New("secure authentication storage requires Windows Credential Manager and CNG")
+	ErrAccountMismatch    = errors.New("credential profile belongs to a different account; select a different profile")
+	ErrConnectionMismatch = errors.New("credential profile belongs to a different connection; select a different profile")
 )
 
 type vault interface {
@@ -78,6 +81,9 @@ func (s *Store) Read(ctx context.Context, id ProfileID) (Profile, error) {
 	p, err := s.read(name)
 	if err != nil {
 		return Profile{}, err
+	}
+	if !enrollmentMatchesProfileID(p, id) {
+		return Profile{}, ErrCorrupt
 	}
 	if _, err := s.OpenSigningKey(ctx, p.SigningKey); err != nil {
 		return Profile{}, err
@@ -151,6 +157,9 @@ func (s *Store) WithProfile(ctx context.Context, id ProfileID, update func(*Edit
 	}
 	return s.lock(ctx, name, func() (err error) {
 		current, readErr := s.read(name)
+		if readErr == nil && !enrollmentMatchesProfileID(current, id) {
+			current, readErr = Profile{}, ErrCorrupt
+		}
 		if readErr != nil && !errors.Is(readErr, ErrNotFound) && !errors.Is(readErr, ErrCorrupt) {
 			return readErr
 		}
@@ -165,7 +174,7 @@ func (s *Store) WithProfile(ctx context.Context, id ProfileID, update func(*Edit
 			return err
 		}
 		if err := update(&edit); err != nil {
-			return sanitize(err, ErrUpdateAborted, context.Canceled, context.DeadlineExceeded, ErrInvalidProfile, ErrKeyUnavailable, ErrKeyNotFound, ErrCorrupt, ErrAccountMismatch)
+			return sanitize(err, ErrUpdateAborted, context.Canceled, context.DeadlineExceeded, ErrInvalidProfile, ErrKeyUnavailable, ErrKeyNotFound, ErrCorrupt, ErrAccountMismatch, ErrConnectionMismatch)
 		}
 		if edit.newKey != "" && (edit.replacement == nil || edit.replacement.SigningKey != edit.newKey) {
 			return ErrUpdateAborted
@@ -178,6 +187,9 @@ func (s *Store) WithProfile(ctx context.Context, id ProfileID, update func(*Edit
 		}
 		if edit.replacement == nil {
 			return nil
+		}
+		if !enrollmentMatchesProfileID(*edit.replacement, id) {
+			return ErrInvalidProfile
 		}
 		data, err := encodeProfile(*edit.replacement)
 		if err != nil {
@@ -195,6 +207,11 @@ func (s *Store) WithProfile(ctx context.Context, id ProfileID, update func(*Edit
 		}
 		return nil
 	})
+}
+
+func enrollmentMatchesProfileID(p Profile, id ProfileID) bool {
+	return p.Enrollment == nil || (strings.EqualFold(id.Service, "github") &&
+		id.Registration == authproto.GitHubRegistration(p.Enrollment.AppID))
 }
 
 // ConnectProfile creates a signing key for an authorization attempt without
@@ -229,6 +246,9 @@ func (s *Store) ConnectProfile(ctx context.Context, authorize func(SigningKey) (
 		if readErr == nil && current.AccountID != profile.AccountID {
 			return ErrAccountMismatch
 		}
+		if readErr == nil && (profile.Enrollment != nil || current.Enrollment != nil) {
+			return ErrConnectionMismatch
+		}
 		profile.SigningKey = key.ref
 		edit.Replace(profile)
 		return nil
@@ -252,6 +272,10 @@ func cloneProfile(p Profile) Profile {
 	if p.Pending != nil {
 		pending := *p.Pending
 		p.Pending = &pending
+	}
+	if p.Enrollment != nil {
+		enrollment := *p.Enrollment
+		p.Enrollment = &enrollment
 	}
 	return p
 }

@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"boba/internal/authproto"
 )
 
 const maxBlob = 2560 // CRED_MAX_CREDENTIAL_BLOB_SIZE
@@ -67,6 +69,14 @@ type Profile struct {
 	AccessExpires  time.Time
 	RefreshExpires time.Time
 	Pending        *PendingRefresh
+	Enrollment     *Enrollment
+}
+
+type Enrollment struct {
+	authproto.EnrollmentGrant
+	AppID  string
+	KeyID  string
+	Active bool
 }
 
 // Profiles can only be serialized by the vault codec.
@@ -88,11 +98,22 @@ func encodeProfile(p Profile) ([]byte, error) {
 	if p.Pending != nil {
 		size += 2 + len(p.Pending.OperationID) + 2 + len(p.Pending.RecoveryKeyRef) + 8 + 12
 	}
+	var enrollmentFields []string
+	if e := p.Enrollment; e != nil {
+		enrollmentFields = []string{e.AppID, e.KeyID, e.Origin, e.ID, e.Receipt, e.ProtocolKey}
+		size += 9
+		for _, field := range enrollmentFields {
+			size += 2 + len(field)
+		}
+	}
 	if size > maxBlob {
 		return nil, ErrInvalidProfile
 	}
 	data := make([]byte, 0, size)
 	data = append(data, 'B', 'O', 'B', 'A', 1)
+	if p.Enrollment != nil {
+		data[4] = 2
+	}
 	for _, field := range fields {
 		data = appendField(data, field)
 	}
@@ -108,11 +129,22 @@ func encodeProfile(p Profile) ([]byte, error) {
 	} else {
 		data = append(data, 0)
 	}
+	if e := p.Enrollment; e != nil {
+		for _, field := range enrollmentFields {
+			data = appendField(data, field)
+		}
+		data = binary.BigEndian.AppendUint64(data, uint64(e.Expires))
+		if e.Active {
+			data = append(data, 1)
+		} else {
+			data = append(data, 0)
+		}
+	}
 	return data, nil
 }
 
 func decodeProfile(data []byte) (Profile, error) {
-	if len(data) > maxBlob || !bytes.HasPrefix(data, []byte{'B', 'O', 'B', 'A', 1}) {
+	if len(data) < 5 || len(data) > maxBlob || !bytes.HasPrefix(data, []byte("BOBA")) || (data[4] != 1 && data[4] != 2) {
 		return Profile{}, ErrCorrupt
 	}
 	r := recordReader{data: data[5:]}
@@ -128,6 +160,17 @@ func decodeProfile(data []byte) (Profile, error) {
 			ExpectedGeneration: r.number(), PreparedAt: r.timestamp(),
 		}
 	}
+	if data[4] == 2 {
+		e := Enrollment{AppID: r.field(), KeyID: r.field()}
+		e.EnrollmentGrant = authproto.EnrollmentGrant{Origin: r.field(), ID: r.field(), Receipt: r.field(),
+			ProtocolKey: r.field(), Expires: int64(r.number())}
+		active := r.take(1)
+		if len(active) != 1 || active[0] > 1 {
+			return Profile{}, ErrCorrupt
+		}
+		e.Active = active[0] == 1
+		p.Enrollment = &e
+	}
 	if r.invalid || len(r.data) != 0 || !validProfile(p) {
 		return Profile{}, ErrCorrupt
 	}
@@ -138,6 +181,12 @@ func validProfile(p Profile) bool {
 	if !validText(p.AccountID, 128) || !validText(p.AccountLogin, 128) ||
 		!validText(p.ConnectionID, 128) || !keyPattern.MatchString(string(p.SigningKey)) ||
 		!validToken(p.AccessToken) || !validToken(p.RefreshToken) || !validTime(p.AccessExpires) || !validTime(p.RefreshExpires) {
+		return false
+	}
+	if e := p.Enrollment; e != nil && (!e.Valid() || !authproto.ValidGitHubClientID(e.AppID) || !authproto.Valid(e.KeyID) ||
+		!authproto.ValidGitHubAccount(p.AccountID, p.AccountLogin) || !authproto.Valid(p.ConnectionID) ||
+		!authproto.ValidGitHubToken(p.AccessToken) || !authproto.ValidGitHubToken(p.RefreshToken) ||
+		p.AccessToken == p.RefreshToken || (!e.Active && (p.Generation != 0 || p.Pending != nil))) {
 		return false
 	}
 	pending := p.Pending

@@ -13,7 +13,7 @@ import (
 const leaseResponseComponents = `("@status" "content-digest" "@method";req "@target-uri";req "content-digest";req)`
 
 var leaseResponseInput = regexp.MustCompile(`^boba=` + regexp.QuoteMeta(leaseResponseComponents) +
-	`;created=([1-9][0-9]{0,11});expires=([1-9][0-9]{0,11});keyid="([A-Za-z0-9_-]{43})";alg="ed25519";tag="(boba-refresh-lease-v1|boba-refresh-terminal-v1)"$`)
+	`;created=([1-9][0-9]{0,11});expires=([1-9][0-9]{0,11});keyid="([A-Za-z0-9_-]{43})";alg="ed25519";tag="(boba-refresh-lease-v1|boba-refresh-terminal-v1|boba-enrollment-grant-v1|boba-enrollment-challenge-v1|boba-enrollment-active-v1)"$`)
 
 const (
 	LeaseSignatureTag    = "boba-refresh-lease-v1"
@@ -35,13 +35,15 @@ func leaseResponseBase(body, requestBody []byte, target, params string) []byte {
 // SignLeaseResponse implements the narrow RFC 9421 response profile for the
 // supplied, already verified POST. The signed status is always 200.
 func SignLeaseResponse(key ed25519.PrivateKey, body, requestBody []byte, target, tag string, now int64) (http.Header, error) {
-	if len(key) != ed25519.PrivateKeySize || now <= 0 || now > 253402300739 ||
-		(tag != LeaseSignatureTag && tag != TerminalSignatureTag) {
+	if len(key) != ed25519.PrivateKeySize || now <= 0 || now > 253402300739 {
 		return nil, ErrRequest
 	}
 	h := make(http.Header)
 	params := fmt.Sprintf(`%s;created=%d;expires=%d;keyid="%s";alg="ed25519";tag="%s"`,
 		leaseResponseComponents, now, now+60, leaseSignerID(key.Public().(ed25519.PublicKey)), tag)
+	if !leaseResponseInput.MatchString("boba=" + params) {
+		return nil, ErrRequest
+	}
 	signature := ed25519.Sign(key, leaseResponseBase(body, requestBody, target, params))
 	h.Set("Content-Digest", contentDigest(body))
 	h.Set("Signature-Input", "boba="+params)

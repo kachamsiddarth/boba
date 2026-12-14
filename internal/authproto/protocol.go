@@ -75,16 +75,17 @@ type Result struct {
 
 // GitHubGrant is sent only in the signed redemption response over TLS.
 type GitHubGrant struct {
-	ClientID       string `json:"client_id"`
-	ConnectionID   string `json:"connection_id"`
-	KeyID          string `json:"key_id"`
-	Generation     uint64 `json:"generation"`
-	AccountID      string `json:"account_id"`
-	Login          string `json:"login"`
-	AccessToken    string `json:"access_token"`
-	RefreshToken   string `json:"refresh_token"`
-	AccessExpires  int64  `json:"access_expires"`
-	RefreshExpires int64  `json:"refresh_expires"`
+	ClientID       string           `json:"client_id"`
+	ConnectionID   string           `json:"connection_id"`
+	KeyID          string           `json:"key_id"`
+	Generation     uint64           `json:"generation"`
+	AccountID      string           `json:"account_id"`
+	Login          string           `json:"login"`
+	AccessToken    string           `json:"access_token"`
+	RefreshToken   string           `json:"refresh_token"`
+	AccessExpires  int64            `json:"access_expires"`
+	RefreshExpires int64            `json:"refresh_expires"`
+	Enrollment     *EnrollmentGrant `json:"enrollment,omitempty"`
 }
 
 func (GitHubGrant) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, "[GitHub grant redacted]") }
