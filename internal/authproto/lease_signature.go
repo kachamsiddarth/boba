@@ -2,7 +2,6 @@ package authproto
 
 import (
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"net/http"
@@ -13,17 +12,21 @@ import (
 const leaseResponseComponents = `("@status" "content-digest" "@method";req "@target-uri";req "content-digest";req)`
 
 var leaseResponseInput = regexp.MustCompile(`^boba=` + regexp.QuoteMeta(leaseResponseComponents) +
-	`;created=([1-9][0-9]{0,11});expires=([1-9][0-9]{0,11});keyid="([A-Za-z0-9_-]{43})";alg="ed25519";tag="(boba-refresh-lease-v1|boba-refresh-terminal-v1|boba-enrollment-grant-v1|boba-enrollment-challenge-v1|boba-enrollment-active-v1)"$`)
+	`;created=([1-9][0-9]{0,11});expires=([1-9][0-9]{0,11});keyid="([A-Za-z0-9_-]{43})";alg="ed25519";tag="(boba-refresh-lease-v1|boba-refresh-lease-v2|boba-refresh-(manifest-head|terminal|challenge|rotate|recover|ack)-v1|boba-enrollment-(grant|challenge|active)-v1)"$`)
 
 const (
-	LeaseSignatureTag    = "boba-refresh-lease-v1"
-	TerminalSignatureTag = "boba-refresh-terminal-v1"
+	LeaseSignatureTag            = "boba-refresh-lease-v1"
+	LeaseV2SignatureTag          = "boba-refresh-lease-v2"
+	ManifestHeadSignatureTag     = "boba-refresh-manifest-head-v1"
+	TerminalSignatureTag         = "boba-refresh-terminal-v1"
+	RefreshChallengeSignatureTag = "boba-refresh-challenge-v1"
+	RefreshRotateSignatureTag    = "boba-refresh-rotate-v1"
+	RefreshRecoverSignatureTag   = "boba-refresh-recover-v1"
+	RefreshAckSignatureTag       = "boba-refresh-ack-v1"
 )
 
 func leaseSignerID(key ed25519.PublicKey) string {
-	jwk := `{"crv":"Ed25519","kty":"OKP","x":"` + base64.RawURLEncoding.EncodeToString(key) + `"}`
-	sum := sha256.Sum256([]byte(jwk))
-	return base64.RawURLEncoding.EncodeToString(sum[:])
+	return Ed25519KeyID(key)
 }
 
 func leaseResponseBase(body, requestBody []byte, target, params string) []byte {

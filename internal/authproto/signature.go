@@ -139,3 +139,13 @@ func Verify(r *http.Request, body []byte, target string, key PublicKey, nonce No
 	hash := sha256.Sum256([]byte(signatureBase(target, digest, inputs[0][5:])))
 	return ecdsa.Verify(public, hash[:], new(big.Int).SetBytes(raw[:32]), new(big.Int).SetBytes(raw[32:]))
 }
+
+// VerifyChallengeRequest additionally binds the client-authored nonce lifetime
+// to the exact signed parameters before it can mint a server challenge.
+func VerifyChallengeRequest(r *http.Request, body []byte, target string, key PublicKey, nonce Nonce, now time.Time) bool {
+	if !Verify(r, body, target, key, nonce, now) {
+		return false
+	}
+	fields := signatureInput.FindStringSubmatch(r.Header.Get("Signature-Input"))
+	return fields != nil && fields[1] == strconv.FormatInt(nonce.Issued, 10) && fields[2] == strconv.FormatInt(nonce.Expires, 10)
+}

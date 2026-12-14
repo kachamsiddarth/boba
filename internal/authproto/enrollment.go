@@ -17,11 +17,13 @@ const (
 )
 
 type EnrollmentGrant struct {
-	Origin      string `json:"origin"`
-	ID          string `json:"id"`
-	Receipt     string `json:"receipt"`
-	Expires     int64  `json:"expires_at"`
-	ProtocolKey string `json:"protocol_key"`
+	Origin        string         `json:"origin"`
+	ID            string         `json:"id"`
+	Receipt       string         `json:"receipt"`
+	Expires       int64          `json:"expires_at"`
+	ProtocolKey   string         `json:"protocol_key"`
+	ManifestTrust *ManifestTrust `json:"manifest_trust,omitempty"`
+	ManifestHead  *ManifestHead  `json:"manifest_head,omitempty"`
 }
 
 func (EnrollmentGrant) Format(w fmt.State, _ rune) {
@@ -42,7 +44,21 @@ func (g EnrollmentGrant) PublicKey() ed25519.PublicKey {
 
 func (g EnrollmentGrant) Valid() bool {
 	_, err := Origin(g.Origin)
-	return err == nil && Valid(g.ID) && Valid(g.Receipt) && g.Expires > 0 && g.Expires <= 253402300799 && g.PublicKey() != nil
+	if err != nil || !Valid(g.ID) || !Valid(g.Receipt) || g.Expires <= 0 || g.Expires > 253402300799 || g.PublicKey() == nil {
+		return false
+	}
+	if g.ManifestTrust == nil && g.ManifestHead == nil {
+		return true // Version-1/2 saved enrollments remain readable.
+	}
+	if g.ManifestTrust == nil || g.ManifestHead == nil || !g.ManifestTrust.Valid() || !g.ManifestHead.Valid() {
+		return false
+	}
+	return g.ManifestTrust.Origin == g.Origin && g.ManifestHead.Origin == g.Origin &&
+		g.ManifestTrust.ClientID == g.ManifestHead.ClientID &&
+		g.ManifestTrust.RootEpoch == g.ManifestHead.RootEpoch &&
+		Match(g.ManifestTrust.RootKeyID, g.ManifestHead.RootKeyID) &&
+		!Match(g.ManifestTrust.RootKeyID, Ed25519KeyID(g.PublicKey())) &&
+		!Match(g.ManifestTrust.RootPublicKey, g.ProtocolKey)
 }
 
 type EnrollmentScope struct {

@@ -3,10 +3,8 @@ package authbroker
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"net/http"
 	"time"
 
@@ -23,33 +21,48 @@ type enrollmentRegistry interface {
 	WithLeaseAuthority(context.Context, func(int64) error) error
 }
 
-// Enrollment is the broker service behind the test/injected activation
-// boundary. Configure it before serving browser transactions.
+// Enrollment is the signed enrollment service. Configure it before serving
+// browser transactions.
 type Enrollment struct {
 	store          enrollmentRegistry
 	origin         string
 	key            ed25519.PrivateKey
 	fingerprintKey [32]byte
+	manifest       *ManifestService
+	now            func() time.Time
 }
 
 // EnableEnrollment adds provisional registration to the existing redemption
-// flow. Activation routes are deliberately left to a future transport.
+// flow and enables its signed activation routes.
 func (b *Broker) EnableEnrollment(store enrollmentRegistry, key ed25519.PrivateKey, fingerprintKey [32]byte) (*Enrollment, error) {
 	if b.github == nil || store == nil || len(key) != ed25519.PrivateKeySize || fingerprintKey == ([32]byte{}) || b.enrollment != nil {
 		return nil, authproto.ErrRequest
 	}
-	e := &Enrollment{store: store, origin: b.origin.String(), key: append(ed25519.PrivateKey(nil), key...), fingerprintKey: fingerprintKey}
+	e := &Enrollment{store: store, origin: b.origin.String(), key: append(ed25519.PrivateKey(nil), key...),
+		fingerprintKey: fingerprintKey, now: b.now}
 	b.enrollment = e
 	return e, nil
 }
 
 func (e *Enrollment) register(ctx context.Context, grant *authproto.GitHubGrant, key authproto.PublicKey) error {
+	var trust *authproto.ManifestTrust
+	var head *authproto.ManifestHead
+	if e.manifest != nil {
+		now := time.Now()
+		if e.now != nil {
+			now = e.now()
+		}
+		root, current, err := e.manifest.enrollment(ctx, now)
+		if err != nil {
+			return err
+		}
+		trust, head = &root, &current
+	}
 	id := refreshstore.ConnectionID{ClientID: grant.ClientID, ID: grant.ConnectionID}
 	receipt, enrollment := authproto.Random(), authproto.Random()
-	fingerprint := hmac.New(sha256.New, e.fingerprintKey[:])
-	_, _ = fingerprint.Write([]byte("boba-github-refresh-fingerprint-v1\x00" + grant.ClientID + "\x00" + grant.RefreshToken))
 	if err := e.store.Register(ctx, refreshstore.Registration{ConnectionID: id, Origin: e.origin, AccountID: grant.AccountID,
-		EnrollmentID: enrollment, Key: key, Receipt: sha256.Sum256([]byte(receipt)), Fingerprint: [32]byte(fingerprint.Sum(nil)),
+		EnrollmentID: enrollment, Key: key, Receipt: sha256.Sum256([]byte(receipt)),
+		Fingerprint:    fingerprintRefreshToken(e.fingerprintKey, grant.ClientID, grant.RefreshToken),
 		RefreshExpires: grant.RefreshExpires}); err != nil {
 		return err
 	}
@@ -58,7 +71,8 @@ func (e *Enrollment) register(ctx context.Context, grant *authproto.GitHubGrant,
 		return authproto.ErrRequest
 	}
 	grant.Enrollment = &authproto.EnrollmentGrant{Origin: e.origin, ID: enrollment, Receipt: receipt,
-		Expires: connection.EnrollmentExpires, ProtocolKey: base64.RawURLEncoding.EncodeToString(e.key.Public().(ed25519.PublicKey))}
+		Expires: connection.EnrollmentExpires, ProtocolKey: base64.RawURLEncoding.EncodeToString(e.key.Public().(ed25519.PublicKey)),
+		ManifestTrust: trust, ManifestHead: head}
 	return nil
 }
 
@@ -137,7 +151,7 @@ func (e *Enrollment) verify(r *http.Request, body []byte, path string, key authp
 }
 
 func (e *Enrollment) response(ctx context.Context, result any, request []byte, path, tag string) (SignedRefreshResponse, error) {
-	data, err := json.Marshal(result)
+	data, err := authproto.CanonicalProtocolJSON(result)
 	if err != nil {
 		return SignedRefreshResponse{}, authproto.ErrRequest
 	}

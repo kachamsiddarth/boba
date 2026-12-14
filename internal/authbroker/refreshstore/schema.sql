@@ -68,6 +68,32 @@ CREATE TABLE leases (
     FOREIGN KEY (app, connection) REFERENCES connections (app, id)
 );
 
+CREATE TABLE manifest_versions (
+    app TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    root_epoch TEXT NOT NULL,
+    root_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    digest BLOB NOT NULL CHECK (length(digest) = 32),
+    root_public BLOB NOT NULL CHECK (length(root_public) = 32),
+    body BLOB NOT NULL CHECK (length(body) BETWEEN 1 AND 32768),
+    signature BLOB NOT NULL CHECK (length(signature) = 64),
+    not_before INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    PRIMARY KEY (app, origin, version)
+);
+
+CREATE TABLE manifest_heads (
+    app TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    root_epoch TEXT NOT NULL,
+    root_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    digest BLOB NOT NULL CHECK (length(digest) = 32),
+    PRIMARY KEY (app, origin),
+    FOREIGN KEY (app, origin, version) REFERENCES manifest_versions (app, origin, version)
+);
+
 CREATE TABLE operations (
     id TEXT PRIMARY KEY NOT NULL,
     app TEXT NOT NULL,
@@ -78,6 +104,10 @@ CREATE TABLE operations (
     dispatch_until INTEGER NOT NULL,
     started INTEGER NOT NULL DEFAULT 0 CHECK (started IN (0, 1)),
     sender_key TEXT NOT NULL,
+    manifest_root_epoch TEXT NOT NULL DEFAULT '',
+    manifest_root_id TEXT NOT NULL DEFAULT '',
+    manifest_version TEXT NOT NULL DEFAULT '',
+    manifest_digest BLOB NOT NULL DEFAULT X'',
     recipient BLOB NOT NULL CHECK (length(recipient) = 32),
     fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
     recovery_expires INTEGER NOT NULL DEFAULT 0,
@@ -90,4 +120,4 @@ CREATE TABLE operations (
 );
 CREATE INDEX operations_dispatch ON operations (state, dispatch_until);
 CREATE INDEX operations_recovery ON operations (recovery_expires) WHERE ciphertext IS NOT NULL;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;

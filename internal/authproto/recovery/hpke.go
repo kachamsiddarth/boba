@@ -58,6 +58,29 @@ func (k PrivateKey) PublicKey() ([32]byte, error) {
 	return [32]byte(raw), nil
 }
 
+// ValidatePin checks that the pinned operation and private sender key are
+// usable before an irreversible upstream refresh request is dispatched.
+func ValidatePin(pin Pin, context Context, sender PrivateKey, now time.Time) error {
+	if pin.trust == nil || pin.operation != context.Operation || !validTime(now.Unix()) ||
+		now.Unix() >= context.RecoveryExpires {
+		return ErrContext
+	}
+	public, err := sender.PublicKey()
+	if err != nil || public != pin.sender {
+		return ErrKey
+	}
+	keyID, err := SenderKeyID(public[:])
+	if err != nil || !authproto.Match(keyID, context.SenderKeyID) {
+		return ErrKey
+	}
+	pin.trust.mu.RLock()
+	defer pin.trust.mu.RUnlock()
+	if pin.trust.manifest.isRevoked(context.SenderKeyID) {
+		return ErrKey
+	}
+	return nil
+}
+
 func publicKey(raw []byte) (kem.PublicKey, error) {
 	if !canonicalX25519(raw) {
 		return nil, ErrKey

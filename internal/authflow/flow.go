@@ -290,7 +290,11 @@ func (c *Client) post(ctx context.Context, path string, input any, sign func(*ht
 
 func (c *Client) postVerified(ctx context.Context, client *http.Client, path string, input any, sign func(*http.Request, []byte) error,
 	result any, verify func(*http.Response, []byte, []byte) bool) error {
-	data, err := json.Marshal(input)
+	encode := json.Marshal
+	if path == authproto.EnrollmentChallengePath || path == authproto.EnrollmentActivatePath {
+		encode = authproto.CanonicalProtocolJSON
+	}
+	data, err := encode(input)
 	if err != nil {
 		return ErrBroker
 	}

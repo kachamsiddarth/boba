@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"strconv"
 	"time"
 
 	"boba/internal/authproto"
@@ -19,17 +20,20 @@ const (
 
 type operationRow struct {
 	Operation
-	app, connection, generation, owner, sender string
-	recipient, fingerprint, receipt            []byte
-	started, hasPayload                        bool
+	app, connection, generation, owner, sender, rootID, manifestRootEpoch, manifestVersion string
+	manifestDigest                                                                         []byte
+	recipient, fingerprint, receipt                                                        []byte
+	started, hasPayload                                                                    bool
 }
 
 func readOperation(ctx context.Context, tx *sql.Tx, id string) (operationRow, bool, error) {
 	var row operationRow
 	err := tx.QueryRowContext(ctx, `SELECT app,connection,generation,state,owner,dispatch_until,sender_key,
-        recipient,fingerprint,recovery_expires,receipt,started,ciphertext IS NOT NULL FROM operations WHERE id=?`, id).Scan(
+		manifest_root_epoch,manifest_root_id,manifest_version,manifest_digest,
+		recipient,fingerprint,recovery_expires,receipt,started,ciphertext IS NOT NULL FROM operations WHERE id=?`, id).Scan(
 		&row.app, &row.connection, &row.generation, &row.State, &row.owner, &row.DispatchUntil,
-		&row.sender, &row.recipient, &row.fingerprint, &row.RecoveryExpires, &row.receipt, &row.started, &row.hasPayload)
+		&row.sender, &row.manifestRootEpoch, &row.rootID, &row.manifestVersion, &row.manifestDigest,
+		&row.recipient, &row.fingerprint, &row.RecoveryExpires, &row.receipt, &row.started, &row.hasPayload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return operationRow{}, false, nil
 	}
@@ -42,6 +46,13 @@ func (row operationRow) matches(scope Scope) bool {
 
 func (row operationRow) at(now int64) Operation {
 	op := row.Operation
+	op.SenderKeyID = row.sender
+	op.ManifestRootKeyID = row.rootID
+	op.ManifestRootEpoch, _ = strconv.ParseUint(row.manifestRootEpoch, 10, 64)
+	op.ManifestVersion, _ = strconv.ParseUint(row.manifestVersion, 10, 64)
+	if len(row.manifestDigest) == len(op.ManifestDigest) {
+		copy(op.ManifestDigest[:], row.manifestDigest)
+	}
 	switch {
 	case op.State == DispatchRecorded && now >= op.DispatchUntil:
 		op.State = Uncertain
@@ -70,19 +81,31 @@ func (s *Local) Claim(ctx context.Context, req Rotate) (Claim, error) {
 		if !allows(c, req.Scope) {
 			return ErrConflict
 		}
-		lease, found, err := readLease(ctx, tx, req.OperationID)
+		lease, err := boundLease(ctx, tx, c, req.Scope, req.LeaseRef)
 		if err != nil {
 			return err
 		}
-		if !found || lease.closed || !lease.matches(c, req.Scope, req.LeaseRef) || lease.RecipientKeyID != recipientID {
+		if lease.closed || lease.Protocol != authproto.LeaseProtocolV2 || lease.RecipientKeyID != recipientID ||
+			!matchesRotateLease(lease.RefreshLease, req) {
 			return ErrConflict
 		}
+		if err := validateLeasedSender(ctx, tx, lease, now); err != nil {
+			return err
+		}
+		manifestDigest, err := decodeManifestDigest(lease.ManifestDigest)
+		if err != nil {
+			return ErrUnavailable
+		}
+		manifestEpoch, _ := strconv.ParseUint(lease.ManifestRootEpoch, 10, 64)
+		manifestVersion, _ := strconv.ParseUint(lease.ManifestVersion, 10, 64)
 		row, found, err := readOperation(ctx, tx, req.OperationID)
 		if err != nil {
 			return err
 		}
 		if found {
-			if !row.matches(req.Scope) || row.sender != req.SenderKeyID ||
+			if !row.matches(req.Scope) || row.sender != req.SenderKeyID || row.rootID != lease.ManifestRootKeyID ||
+				row.manifestRootEpoch != lease.ManifestRootEpoch || row.manifestVersion != lease.ManifestVersion ||
+				subtle.ConstantTimeCompare(row.manifestDigest, manifestDigest[:]) != 1 ||
 				subtle.ConstantTimeCompare(row.recipient, req.Recipient[:]) != 1 ||
 				subtle.ConstantTimeCompare(row.fingerprint, req.Fingerprint[:]) != 1 {
 				return ErrConflict
@@ -111,14 +134,19 @@ func (s *Local) Claim(ctx context.Context, req Rotate) (Claim, error) {
 		owner := authproto.Random()
 		until := now + dispatchLifetime
 		result, err := tx.ExecContext(ctx, `INSERT INTO operations
-            (id,app,connection,generation,state,owner,dispatch_until,sender_key,recipient,fingerprint)
-            VALUES (?,?,?,?,'dispatch_recorded',?,?,?,?,?) ON CONFLICT DO NOTHING`,
+            (id,app,connection,generation,state,owner,dispatch_until,sender_key,manifest_root_epoch,manifest_root_id,
+             manifest_version,manifest_digest,recipient,fingerprint)
+            VALUES (?,?,?,?,'dispatch_recorded',?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
 			req.OperationID, req.ClientID, req.ID, generation(req.Generation), owner, until,
-			req.SenderKeyID, req.Recipient[:], req.Fingerprint[:])
+			req.SenderKeyID, lease.ManifestRootEpoch, lease.ManifestRootKeyID, lease.ManifestVersion,
+			manifestDigest[:], req.Recipient[:], req.Fingerprint[:])
 		if err := one(result, err, ErrConflict); err != nil {
 			return err
 		}
-		out = Claim{Operation: Operation{State: DispatchRecorded, DispatchUntil: until}, Permit: &Permit{Scope: req.Scope, Owner: owner}}
+		out = Claim{Operation: Operation{State: DispatchRecorded, DispatchUntil: until,
+			ManifestRootEpoch: manifestEpoch, ManifestRootKeyID: lease.ManifestRootKeyID,
+			ManifestVersion: manifestVersion, ManifestDigest: manifestDigest,
+			SenderKeyID: lease.SenderKeyID}, Permit: &Permit{Scope: req.Scope, Owner: owner}}
 		return nil
 	})
 	if err != nil {
@@ -128,6 +156,80 @@ func (s *Local) Claim(ctx context.Context, req Rotate) (Claim, error) {
 		return Claim{}, ErrConflict
 	}
 	return out, nil
+}
+
+// CheckRotate verifies lease and challenge eligibility without consuming the
+// nonce, creating a claim, or granting dispatch authority.
+func (s *Local) CheckRotate(ctx context.Context, req Rotate) error {
+	if !validScope(req.Scope) || req.Action != RotateAction || req.Generation == math.MaxUint64 ||
+		req.Fingerprint == (Digest{}) || !req.LeaseRef.valid() || !authproto.Valid(req.SenderKeyID) {
+		return ErrInvalid
+	}
+	recipientID, err := recovery.SenderKeyID(req.Recipient[:])
+	if err != nil {
+		return ErrInvalid
+	}
+	return s.guard(ctx, false, func(tx *sql.Tx, now int64) error {
+		c, err := readConnection(ctx, tx, req.ConnectionID, now)
+		if err != nil {
+			return err
+		}
+		lease, err := boundLease(ctx, tx, c, req.Scope, req.LeaseRef)
+		if err != nil {
+			return err
+		}
+		if !allows(c, req.Scope) || lease.closed ||
+			lease.RecipientKeyID != recipientID || !matchesRotateLease(lease.RefreshLease, req) {
+			return ErrConflict
+		}
+		var manifestDigest Digest
+		if lease.Protocol == authproto.LeaseProtocolV2 {
+			if err := validateLeasedSender(ctx, tx, lease, now); err != nil {
+				return err
+			}
+			manifestDigest, err = decodeManifestDigest(lease.ManifestDigest)
+			if err != nil {
+				return ErrUnavailable
+			}
+		} else if lease.Protocol != authproto.LeaseProtocol {
+			return ErrConflict
+		}
+		challenge, err := readChallenge(ctx, tx, req.Scope, req.Nonce.Value, now)
+		if err != nil {
+			return err
+		}
+		if challenge.Nonce != req.Nonce {
+			return ErrReplay
+		}
+		row, found, err := readOperation(ctx, tx, req.OperationID)
+		if err != nil {
+			return err
+		}
+		if found {
+			if lease.Protocol != authproto.LeaseProtocolV2 {
+				return ErrConflict
+			}
+			if !row.matches(req.Scope) || row.sender != req.SenderKeyID || row.rootID != lease.ManifestRootKeyID ||
+				row.manifestRootEpoch != lease.ManifestRootEpoch || row.manifestVersion != lease.ManifestVersion ||
+				subtle.ConstantTimeCompare(row.manifestDigest, manifestDigest[:]) != 1 ||
+				subtle.ConstantTimeCompare(row.recipient, req.Recipient[:]) != 1 {
+				return ErrConflict
+			}
+			if subtle.ConstantTimeCompare(row.fingerprint, req.Fingerprint[:]) != 1 {
+				return ErrConflict
+			}
+			return nil
+		}
+		if c.Generation != req.Generation || c.awaiting != "" || c.RefreshExpires <= now || now >= lease.claimBefore ||
+			subtle.ConstantTimeCompare(c.fingerprint, req.Fingerprint[:]) != 1 {
+			return ErrConflict
+		}
+		dispatched, err := hasDispatch(ctx, tx, req.ConnectionID, req.Generation)
+		if err == nil && dispatched {
+			return ErrConflict
+		}
+		return err
+	})
 }
 
 const dispatchCondition = ` WHERE id=? AND app=? AND connection=? AND generation=? AND owner=?
@@ -202,7 +304,7 @@ func (s *Local) PrepareSeal(ctx context.Context, permit Permit) (int64, error) {
 		args := append([]any{clock, recoveryLifetime}, dispatchArgs(permit, clock)...)
 		args = append(args, clock, recoveryLifetime)
 		err := tx.QueryRowContext(ctx, `UPDATE operations SET recovery_expires=CASE WHEN recovery_expires=0
-            THEN COALESCE(?,unixepoch())+? ELSE recovery_expires END`+dispatchCondition+` AND started=1
+			THEN COALESCE(?,unixepoch())+? ELSE recovery_expires END`+dispatchCondition+`
 			AND (CASE WHEN recovery_expires=0 THEN COALESCE(?,unixepoch())+? ELSE recovery_expires END)
 				<= (SELECT max_recovery_expires FROM leases WHERE operation=operations.id AND closed=0)
             RETURNING recovery_expires`, args...).Scan(&expiry)
@@ -292,8 +394,8 @@ func checkDispatch(ctx context.Context, tx *sql.Tx, permit Permit, now int64) er
 
 // Recover consumes the scoped nonce and returns sealed bytes only from the
 // same transaction that verifies the generation and payload eligibility.
-func (s *Local) Recover(ctx context.Context, proof Proof) (Recovery, error) {
-	if !validScope(proof.Scope) || proof.Action != RecoverAction {
+func (s *Local) Recover(ctx context.Context, proof Proof, ref LeaseRef) (Recovery, error) {
+	if !validScope(proof.Scope) || proof.Action != RecoverAction || proof.Generation == math.MaxUint64 || !ref.valid() {
 		return Recovery{}, ErrInvalid
 	}
 	var out Recovery
@@ -305,19 +407,19 @@ func (s *Local) Recover(ctx context.Context, proof Proof) (Recovery, error) {
 		if !allows(c, proof.Scope) {
 			return ErrConflict
 		}
+		lease, err := boundLease(ctx, tx, c, proof.Scope, ref)
+		if err != nil {
+			return err
+		}
 		row, found, err := readOperation(ctx, tx, proof.OperationID)
 		if err != nil {
 			return err
 		}
 		if found {
-			if !row.matches(proof.Scope) {
+			if lease.closed || !row.matches(proof.Scope) {
 				return ErrConflict
 			}
-			lease, exists, err := readLease(ctx, tx, proof.OperationID)
-			if err != nil {
-				return err
-			}
-			if !exists || lease.closed || row.RecoveryExpires > lease.maxExpiry {
+			if row.RecoveryExpires > lease.maxExpiry {
 				return ErrConflict
 			}
 			out.Operation, err = persistExpiry(ctx, tx, proof.Scope, row, now)
@@ -417,8 +519,8 @@ func persistExpiry(ctx context.Context, tx *sql.Tx, scope Scope, row operationRo
 	}
 }
 
-func (s *Local) Acknowledge(ctx context.Context, proof Proof, receipt Digest) error {
-	if !validScope(proof.Scope) || proof.Action != AckAction || receipt == (Digest{}) {
+func (s *Local) Acknowledge(ctx context.Context, proof Proof, ref LeaseRef, receipt Digest) error {
+	if !validScope(proof.Scope) || proof.Action != AckAction || proof.Generation == math.MaxUint64 || !ref.valid() || receipt == (Digest{}) {
 		return ErrInvalid
 	}
 	return s.transaction(ctx, func(tx *sql.Tx, now int64) error {
@@ -427,6 +529,13 @@ func (s *Local) Acknowledge(ctx context.Context, proof Proof, receipt Digest) er
 			return err
 		}
 		if !allows(c, proof.Scope) {
+			return ErrConflict
+		}
+		lease, err := boundLease(ctx, tx, c, proof.Scope, ref)
+		if err != nil {
+			return err
+		}
+		if lease.closed {
 			return ErrConflict
 		}
 		row, found, err := readOperation(ctx, tx, proof.OperationID)

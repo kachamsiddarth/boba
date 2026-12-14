@@ -4,15 +4,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"boba/internal/authproto"
+	"boba/internal/authproto/recovery"
 )
 
 const testTime int64 = 1_800_000_000
@@ -77,6 +81,7 @@ func proof(t *testing.T, s Store, scope Scope, now int64) Proof {
 func activate(t *testing.T, s Store, c Registration, now int64) {
 	t.Helper()
 	ctx := context.Background()
+	_ = installTestManifest(t, s, c.ClientID, c.Origin)
 	if err := s.Register(ctx, c); err != nil {
 		t.Fatal(err)
 	}
@@ -85,11 +90,68 @@ func activate(t *testing.T, s Store, c Registration, now int64) {
 	}
 }
 
+type testManifestInfo struct {
+	rootID, senderID string
+	digest           Digest
+}
+
+func installTestManifest(t *testing.T, s Store, app, origin string) testManifestInfo {
+	t.Helper()
+	rootSeed := sha256.Sum256([]byte("boba refresh test root\x00" + app + "\x00" + origin))
+	rootPrivate := ed25519.NewKeyFromSeed(rootSeed[:])
+	defer clear(rootPrivate)
+	senderRaw := sha256.Sum256([]byte("boba refresh test sender\x00" + app + "\x00" + origin))
+	sender, err := recovery.ImportPrivateKey(senderRaw[:])
+	clear(senderRaw[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	senderPublic, err := sender.PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	senderID, err := recovery.SenderKeyID(senderPublic[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := recovery.Manifest{ClientID: app, ExpiresAt: testTime + 8*24*60*60,
+		Keys: []recovery.SenderKey{{KeyID: senderID, NotAfter: testTime + 8*24*60*60,
+			NotBefore: testTime - 60, PublicKey: base64.RawURLEncoding.EncodeToString(senderPublic[:])}},
+		NotBefore: testTime - 60, Origin: origin, Protocol: recovery.ManifestProtocol, Version: "1"}
+	body, err := manifest.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(body)
+	rootPublic := rootPrivate.Public().(ed25519.PublicKey)
+	rootID := authproto.Ed25519KeyID(rootPublic)
+	snapshot := ManifestSnapshot{Origin: origin, ClientID: app, RootKeyID: rootID, RootEpoch: 1, Version: 1,
+		RootPublicKey: append([]byte(nil), rootPublic...), Body: body, Signature: ed25519.Sign(rootPrivate, body)}
+	copy(snapshot.Digest[:], digest[:])
+	if _, err := validateManifestSnapshot(snapshot); err != nil {
+		var parsed recovery.Manifest
+		decodeErr := authproto.Decode(snapshot.Body, &parsed)
+		canonical, canonicalErr := parsed.Canonical()
+		t.Fatalf("invalid generated manifest fixture: %v; app=%v epoch=%d version=%d rootid=%v rootlen=%d siglen=%d bodylen=%d digest=%v decode=%v canonical=%v equal=%v signature=%v",
+			err, authproto.ValidGitHubClientID(snapshot.ClientID), snapshot.RootEpoch, snapshot.Version,
+			authproto.Valid(snapshot.RootKeyID), len(snapshot.RootPublicKey), len(snapshot.Signature), len(snapshot.Body),
+			sha256.Sum256(snapshot.Body) == [32]byte(snapshot.Digest), decodeErr, canonicalErr, bytes.Equal(canonical, snapshot.Body),
+			ed25519.Verify(ed25519.PublicKey(snapshot.RootPublicKey), snapshot.Body, snapshot.Signature))
+	}
+	if err := s.InstallManifest(context.Background(), snapshot); err != nil {
+		t.Fatalf("install trusted test manifest: %v", err)
+	}
+	return testManifestInfo{rootID: rootID, senderID: senderID, digest: Digest(digest)}
+}
+
 func rotation(t *testing.T, s Store, c Registration, id string, gen uint64, now int64) Rotate {
 	t.Helper()
 	recipient := [32]byte{9}
+	manifest := installTestManifest(t, s, c.ClientID, c.Origin)
 	lease, err := s.IssueLease(context.Background(), LeaseRequest{
 		Proof: proof(t, s, scope(c, id, gen, LeaseAction), now), AccountID: c.AccountID, Origin: c.Origin, Recipient: recipient,
+		Protocol: authproto.LeaseProtocolV2, SenderKeyID: manifest.senderID, ManifestRootEpoch: 1,
+		ManifestRootKeyID: manifest.rootID, ManifestVersion: 1, ManifestDigest: manifest.digest,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +161,19 @@ func rotation(t *testing.T, s Store, c Registration, id string, gen uint64, now 
 		t.Fatal(err)
 	}
 	return Rotate{Proof: proof(t, s, scope(c, id, gen, RotateAction), now), Fingerprint: c.Fingerprint,
-		LeaseRef: LeaseRef{LeaseID: lease.LeaseID, LeaseDigest: digest}, SenderKeyID: authproto.Random(), Recipient: recipient}
+		LeaseRef: LeaseRef{LeaseID: lease.LeaseID, LeaseDigest: digest}, LeaseProtocol: authproto.LeaseProtocolV2,
+		SenderKeyID: manifest.senderID, Recipient: recipient, ManifestRootEpoch: 1, ManifestRootKeyID: manifest.rootID,
+		ManifestVersion: 1, ManifestDigest: manifest.digest}
+}
+
+func savedLeaseRef(t *testing.T, s *Local, operation string) LeaseRef {
+	t.Helper()
+	var id string
+	var body []byte
+	if err := s.db.QueryRow(`SELECT lease_id, body FROM leases WHERE operation=?`, operation).Scan(&id, &body); err != nil {
+		t.Fatal(err)
+	}
+	return LeaseRef{LeaseID: id, LeaseDigest: sha256.Sum256(body)}
 }
 
 func TestConcurrentClaimsAcrossLocalInstances(t *testing.T) {
@@ -162,6 +236,51 @@ func TestConcurrentClaimsAcrossLocalInstances(t *testing.T) {
 			Origin: registration.Origin, AccountID: registration.AccountID, Recipient: duplicate.Recipient}); !errors.Is(err, ErrConflict) {
 			t.Fatalf("duplicate lease tuple was admitted: %v", err)
 		}
+	}
+}
+
+func TestOpenLocalMigratesVersionOneManifestSchemaSafely(t *testing.T) {
+	ctx := context.Background()
+	now := testTime
+	path := filepath.Join(t.TempDir(), "v1.db")
+	store := openTest(t, path, &now)
+	c := fixture(t, "migration")
+	if err := store.Register(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the prior v1 schema inside the same restore-fenced transaction.
+	if err := store.transaction(ctx, func(tx *sql.Tx, _ int64) error {
+		for _, statement := range []string{
+			`DROP TABLE manifest_heads`, `DROP TABLE manifest_versions`,
+			`ALTER TABLE operations DROP COLUMN manifest_digest`,
+			`ALTER TABLE operations DROP COLUMN manifest_version`,
+			`ALTER TABLE operations DROP COLUMN manifest_root_id`,
+			`ALTER TABLE operations DROP COLUMN manifest_root_epoch`,
+			`PRAGMA user_version=1`,
+		} {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := OpenLocal(ctx, path, testAuthority(t, path))
+	if err != nil {
+		t.Fatalf("migrate supported v1 store: %v", err)
+	}
+	defer migrated.Close()
+	migrated.now = func() int64 { return now }
+	var version int
+	if err := migrated.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 2 {
+		t.Fatalf("migrated schema version = %d, err=%v", version, err)
+	}
+	if _, err := migrated.Connection(ctx, c.ConnectionID); err != nil {
+		t.Fatalf("migration lost the existing connection: %v", err)
 	}
 }
 
@@ -292,7 +411,7 @@ func TestNonceScopeAndExpiry(t *testing.T) {
 	if err := s.Cleanup(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Recover(ctx, proof(t, s, scope(c, req.OperationID, 0, RecoverAction), now)); err != nil {
+	if _, err := s.Recover(ctx, proof(t, s, scope(c, req.OperationID, 0, RecoverAction), now), req.LeaseRef); err != nil {
 		t.Fatalf("expired challenge blocked a fresh recovery: %v", err)
 	}
 }
@@ -373,7 +492,7 @@ func TestCommittedAndUncertainStatesSurviveRestart(t *testing.T) {
 	}{{good, Committed}, {abandoned, Uncertain}, {denied, Rejected}} {
 		sel := check.permit.Scope
 		sel.Action = RecoverAction
-		if op, err := s.Recover(ctx, proof(t, s, sel, now)); err != nil || op.State != check.state {
+		if op, err := s.Recover(ctx, proof(t, s, sel, now), savedLeaseRef(t, s, sel.OperationID)); err != nil || op.State != check.state {
 			t.Fatalf("restart state = %q, want %q: %v", op.State, check.state, err)
 		}
 	}
@@ -389,7 +508,7 @@ func TestCommittedAndUncertainStatesSurviveRestart(t *testing.T) {
 	}
 	ack := scope(c, good.OperationID, 0, AckAction)
 	for range 2 {
-		if err := s.Acknowledge(ctx, proof(t, s, ack, now), sealed.Receipt); err != nil {
+		if err := s.Acknowledge(ctx, proof(t, s, ack, now), savedLeaseRef(t, s, ack.OperationID), sealed.Receipt); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -404,19 +523,22 @@ func TestCommittedAndUncertainStatesSurviveRestart(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, `SELECT ciphertext FROM operations WHERE id=?`, good.OperationID).Scan(&stored); err != nil || stored != nil {
 		t.Fatalf("cleanup did not expire acknowledged ciphertext: %v", err)
 	}
-	if err := s.Acknowledge(ctx, proof(t, s, ack, now), sealed.Receipt); err != nil {
+	if err := s.Acknowledge(ctx, proof(t, s, ack, now), savedLeaseRef(t, s, ack.OperationID), sealed.Receipt); err != nil {
 		t.Fatalf("cleanup removed acknowledgment proof: %v", err)
 	}
-	if got, err := s.Recover(ctx, proof(t, s, scope(unacked, unackedPermit.OperationID, 0, RecoverAction), now)); err != nil || got.State != PayloadExpired {
+	if got, err := s.Recover(ctx, proof(t, s, scope(unacked, unackedPermit.OperationID, 0, RecoverAction), now),
+		savedLeaseRef(t, s, unackedPermit.OperationID)); err != nil || got.State != PayloadExpired {
 		t.Fatalf("unacknowledged result did not expire safely: %v", err)
 	}
-	if err := s.Acknowledge(ctx, proof(t, s, scope(unacked, unackedPermit.OperationID, 0, AckAction), now), unackedResult.Receipt); err != nil {
+	if err := s.Acknowledge(ctx, proof(t, s, scope(unacked, unackedPermit.OperationID, 0, AckAction), now),
+		savedLeaseRef(t, s, unackedPermit.OperationID), unackedResult.Receipt); err != nil {
 		t.Fatalf("cleanup removed expired result's acknowledgment proof: %v", err)
 	}
 	if next, err := s.Claim(ctx, rotation(t, s, c, authproto.Random(), 1, now)); err != nil || next.Permit == nil {
 		t.Fatalf("ACK did not open the next generation: %v", err)
 	}
-	if _, err := s.Recover(ctx, proof(t, s, scope(c, good.OperationID, 0, RecoverAction), now)); !errors.Is(err, ErrConflict) {
+	if _, err := s.Recover(ctx, proof(t, s, scope(c, good.OperationID, 0, RecoverAction), now),
+		savedLeaseRef(t, s, good.OperationID)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("older result was exposed after a later dispatch: %v", err)
 	}
 }
@@ -434,7 +556,7 @@ func TestObservedUncertaintySurvivesClockCorrectionWithoutCleanup(t *testing.T) 
 		t.Fatalf("claim failed: %v", err)
 	}
 	now += dispatchLifetime
-	if seen, err := s.Recover(ctx, proof(t, s, scope(c, id, 0, RecoverAction), now)); err != nil || seen.State != Uncertain {
+	if seen, err := s.Recover(ctx, proof(t, s, scope(c, id, 0, RecoverAction), now), savedLeaseRef(t, s, id)); err != nil || seen.State != Uncertain {
 		t.Fatalf("expired dispatch not reported as uncertain: %v", err)
 	}
 	now = testTime

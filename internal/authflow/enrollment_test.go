@@ -87,8 +87,7 @@ func TestGitHubEnrollmentLifecycleWithFakeIssuer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	enrollment, err := broker.EnableEnrollment(registry, signing, sha256.Sum256([]byte("fixture-fingerprint-key")))
-	if err != nil {
+	if err := broker.EnableRefreshHTTP(registry, signing, sha256.Sum256([]byte("fixture-fingerprint-key"))); err != nil {
 		t.Fatal(err)
 	}
 	server.Config.Handler = broker
@@ -111,36 +110,35 @@ func TestGitHubEnrollmentLifecycleWithFakeIssuer(t *testing.T) {
 				var attempts atomic.Int32
 				var failed atomic.Bool
 				transport := mockGitHubTransport(func(r *http.Request) (*http.Response, error) {
-					data, err := io.ReadAll(r.Body)
-					if err != nil {
-						return nil, err
-					}
-					defer clear(data)
-					var response authbroker.SignedRefreshResponse
 					switch r.URL.Path {
 					case authproto.EnrollmentChallengePath:
-						response, err = enrollment.Challenge(r, data)
+						return server.Client().Transport.RoundTrip(r)
 					case authproto.EnrollmentActivatePath:
 						attempts.Add(1)
 						interrupted := !failed.Swap(true)
 						if interrupted && mode == "before-activation" {
 							return nil, errors.New("test-only secret diagnostic")
 						}
-						response, err = enrollment.Activate(r, data)
-						if err == nil && interrupted && mode == "lost-response" {
+						response, err := server.Client().Transport.RoundTrip(r)
+						if err != nil {
+							return nil, err
+						}
+						if interrupted && mode == "lost-response" {
+							response.Body.Close()
 							return nil, errors.New("test-only secret diagnostic")
 						}
-						if err == nil && interrupted && mode == "tampered-response" {
-							response.Body = bytes.Replace(response.Body, []byte(`"account_id":"42"`), []byte(`"account_id":"43"`), 1)
+						if interrupted && mode == "tampered-response" {
+							raw, err := io.ReadAll(response.Body)
+							response.Body.Close()
+							if err != nil {
+								return nil, err
+							}
+							response.Body = io.NopCloser(bytes.NewReader(bytes.Replace(raw, []byte(`"account_id":"42"`), []byte(`"account_id":"43"`), 1)))
 						}
+						return response, nil
 					default:
 						return nil, errors.New("unexpected activation path")
 					}
-					if err != nil {
-						return nil, err
-					}
-					response.Header.Set("Content-Type", "application/json")
-					return &http.Response{StatusCode: http.StatusOK, Header: response.Header, Body: io.NopCloser(bytes.NewReader(response.Body))}, nil
 				})
 				client := base.WithEnrollmentTransport(transport)
 				if mode == "tampered-grant" || mode == "wrong-generation" || mode == "expired-grant" {

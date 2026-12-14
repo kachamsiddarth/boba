@@ -64,17 +64,41 @@ func OpenLocal(ctx context.Context, path, authority string) (*Local, error) {
 	if err != nil {
 		return nil, safe(ctx, err)
 	}
-	if err := s.guard(ctx, false, func(tx *sql.Tx, _ int64) error {
-		var version int
-		if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 1 {
-			return ErrUnavailable
-		}
-		return nil
-	}); err != nil {
+	if err := s.migrate(ctx); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
 	return s, nil
+}
+
+func (s *Local) migrate(ctx context.Context) error {
+	return s.guard(ctx, true, func(tx *sql.Tx, _ int64) error {
+		var version int
+		if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+			return ErrUnavailable
+		}
+		switch version {
+		case 2:
+			return nil
+		case 1:
+			for _, statement := range []string{
+				`ALTER TABLE operations ADD COLUMN manifest_root_epoch TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE operations ADD COLUMN manifest_root_id TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE operations ADD COLUMN manifest_version TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE operations ADD COLUMN manifest_digest BLOB NOT NULL DEFAULT X''`,
+				`CREATE TABLE manifest_versions (app TEXT NOT NULL, origin TEXT NOT NULL, root_epoch TEXT NOT NULL, root_id TEXT NOT NULL, version TEXT NOT NULL, digest BLOB NOT NULL CHECK(length(digest)=32), root_public BLOB NOT NULL CHECK(length(root_public)=32), body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 32768), signature BLOB NOT NULL CHECK(length(signature)=64), not_before INTEGER NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(app,origin,version))`,
+				`CREATE TABLE manifest_heads (app TEXT NOT NULL, origin TEXT NOT NULL, root_epoch TEXT NOT NULL, root_id TEXT NOT NULL, version TEXT NOT NULL, digest BLOB NOT NULL CHECK(length(digest)=32), PRIMARY KEY(app,origin), FOREIGN KEY(app,origin,version) REFERENCES manifest_versions(app,origin,version))`,
+				`PRAGMA user_version=2`,
+			} {
+				if _, err := tx.ExecContext(ctx, statement); err != nil {
+					return ErrUnavailable
+				}
+			}
+			return nil
+		default:
+			return ErrUnavailable
+		}
+	})
 }
 
 func validPaths(path, authority string) bool {

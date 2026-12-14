@@ -133,7 +133,7 @@ func TestRecoveryReturnsExactSealedDeadlineOncePerNonce(t *testing.T) {
 	results := make(chan outcome, 2)
 	for _, store := range []*Local{a, b} {
 		go func() {
-			got, err := store.Recover(ctx, single)
+			got, err := store.Recover(ctx, single, req.LeaseRef)
 			results <- outcome{got, err}
 		}()
 	}
@@ -154,15 +154,15 @@ func TestRecoveryReturnsExactSealedDeadlineOncePerNonce(t *testing.T) {
 	if got, err := b.Claim(ctx, req); err != nil || got.Permit != nil || got.State != Committed {
 		t.Fatalf("duplicate claim did not return metadata only: %v", err)
 	}
-	if err := a.Acknowledge(ctx, proof(t, a, scope(c, req.OperationID, 0, AckAction), now), sealed.Receipt); err != nil {
+	if err := a.Acknowledge(ctx, proof(t, a, scope(c, req.OperationID, 0, AckAction), now), req.LeaseRef, sealed.Receipt); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := b.Recover(ctx, proof(t, a, recoverScope, now)); err != nil || got.State != Acknowledged || got.Payload == nil {
+	if got, err := b.Recover(ctx, proof(t, a, recoverScope, now), req.LeaseRef); err != nil || got.State != Acknowledged || got.Payload == nil {
 		t.Fatalf("ACK prematurely removed the payload: %v", err)
 	}
 	c.Fingerprint = sealed.Fingerprint
 	_ = claimPermit(t, b, rotation(t, a, c, authproto.Random(), 1, now))
-	if got, err := a.Recover(ctx, proof(t, b, recoverScope, now)); !errors.Is(err, ErrConflict) || got.Payload != nil {
+	if got, err := a.Recover(ctx, proof(t, b, recoverScope, now), req.LeaseRef); !errors.Is(err, ErrConflict) || got.Payload != nil {
 		t.Fatalf("superseded operation returned a payload: %v", err)
 	}
 }

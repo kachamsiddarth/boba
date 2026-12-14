@@ -88,6 +88,9 @@ type ChallengeRequest struct {
 	Scope
 	ClientNonce      string
 	Created, Expires int64
+	// Origin and AccountID bind HTTP refresh challenges to the registered
+	// identity. Enrollment challenges already use their own scope protocol.
+	Origin, AccountID string
 }
 
 type Challenge struct {
@@ -104,14 +107,33 @@ type Proof struct {
 type Rotate struct {
 	Proof
 	LeaseRef
-	Fingerprint Digest
-	SenderKeyID string
-	Recipient   [32]byte
+	Fingerprint       Digest
+	LeaseProtocol     string
+	SenderKeyID       string
+	Recipient         [32]byte
+	ManifestRootEpoch uint64
+	ManifestRootKeyID string
+	ManifestVersion   uint64
+	ManifestDigest    Digest
+}
+
+// ManifestSnapshot contains public manifest bytes and their signature. The
+// broker trust service must pin the root before installing it; the store
+// validates canonical bytes/signature and persists versions before lease use.
+type ManifestSnapshot struct {
+	Origin, ClientID, RootKeyID string
+	RootEpoch, Version          uint64
+	Digest                      Digest
+	RootPublicKey               []byte
+	Body, Signature             []byte
 }
 
 type Operation struct {
-	State                          State
-	DispatchUntil, RecoveryExpires int64
+	State                              State
+	DispatchUntil, RecoveryExpires     int64
+	ManifestRootEpoch, ManifestVersion uint64
+	ManifestRootKeyID, SenderKeyID     string
+	ManifestDigest                     Digest
 }
 
 // Permit is returned only after a first claim commits. An ordinary state read
@@ -150,20 +172,25 @@ type SealedResult struct {
 
 type Store interface {
 	LeaseStore
+	InstallManifest(context.Context, ManifestSnapshot) error
+	CurrentManifest(context.Context, string, string) (ManifestSnapshot, error)
+	ManifestVersion(context.Context, string, string, uint64) (ManifestSnapshot, error)
 	Register(context.Context, Registration) error
 	IssueChallenge(context.Context, ChallengeRequest) (Challenge, error)
 	Activate(context.Context, Proof, Digest) error
+	CheckRotate(context.Context, Rotate) error
 	Claim(context.Context, Rotate) (Claim, error)
 	// Dispatch invokes send at most once per permit under the authority guard.
 	// send must perform a single bounded, synchronous attempt, respect the
 	// supplied context, and must not call the store or start a background send.
 	Dispatch(context.Context, Permit, func(context.Context)) error
-	// PrepareSeal fixes the recovery expiry before encryption. Its return value
-	// must be used in the authenticated envelope and passed to Commit unchanged.
+	// PrepareSeal fixes the recovery expiry before upstream dispatch and sealing.
+	// Its return value must be used in the authenticated envelope and passed to
+	// Commit unchanged.
 	PrepareSeal(context.Context, Permit) (int64, error)
 	Commit(context.Context, Permit, SealedResult) error
 	CloseDispatch(context.Context, Permit, State) error
-	Recover(context.Context, Proof) (Recovery, error)
-	Acknowledge(context.Context, Proof, Digest) error
+	Recover(context.Context, Proof, LeaseRef) (Recovery, error)
+	Acknowledge(context.Context, Proof, LeaseRef, Digest) error
 	Cleanup(context.Context) error
 }

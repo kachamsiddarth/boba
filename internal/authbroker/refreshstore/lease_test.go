@@ -27,9 +27,12 @@ func TestLeaseImmutableAcrossRestartAndExclusiveClaim(t *testing.T) {
 	req := rotation(t, a, c, authproto.Random(), 0, now)
 	b := openTest(t, path, &now)
 	defer b.Close()
+	manifest := installTestManifest(t, b, c.ClientID, c.Origin)
 	leaseScope := req.Scope
 	leaseScope.Action = LeaseAction
-	issue := LeaseRequest{Proof: proof(t, b, leaseScope, now), Origin: c.Origin, AccountID: c.AccountID, Recipient: req.Recipient}
+	issue := LeaseRequest{Proof: proof(t, b, leaseScope, now), Origin: c.Origin, AccountID: c.AccountID,
+		Recipient: req.Recipient, Protocol: authproto.LeaseProtocolV2, SenderKeyID: manifest.senderID,
+		ManifestRootEpoch: 1, ManifestRootKeyID: manifest.rootID, ManifestVersion: 1, ManifestDigest: manifest.digest}
 	now += 15
 	retry, err := b.IssueLease(ctx, issue)
 	digest, digestErr := retry.Digest()
@@ -55,6 +58,10 @@ func TestLeaseImmutableAcrossRestartAndExclusiveClaim(t *testing.T) {
 		t.Fatalf("substituted digest was admitted: %v", err)
 	}
 	now = testTime + authproto.LeaseClaimSeconds
+	req.Proof = proof(t, b, req.Scope, now)
+	if err := b.CheckRotate(ctx, req); !errors.Is(err, ErrConflict) {
+		t.Fatalf("rotate validation admitted an expired lease: %v", err)
+	}
 	if out, err := b.Claim(ctx, req); !errors.Is(err, ErrConflict) || out.Permit != nil {
 		t.Fatalf("claim admitted at the exclusive deadline: %v", err)
 	}
@@ -143,7 +150,7 @@ func TestLeaseBoundsAndTerminalResults(t *testing.T) {
 	}
 	ack := permit.Scope
 	ack.Action = AckAction
-	if err := s.Acknowledge(ctx, proof(t, s, ack, now), sealed.Receipt); err != nil {
+	if err := s.Acknowledge(ctx, proof(t, s, ack, now), request.LeaseRef, sealed.Receipt); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := s.Terminal(ctx, terminalRequest(t, s, request, now)); !errors.Is(err, ErrConflict) || got.Reason != "" {
@@ -159,7 +166,7 @@ func TestLeaseBoundsAndTerminalResults(t *testing.T) {
 	}
 	recoverScope := permit.Scope
 	recoverScope.Action = RecoverAction
-	if got, err := s.Recover(ctx, proof(t, s, recoverScope, now)); err != nil || got.Payload != nil {
+	if got, err := s.Recover(ctx, proof(t, s, recoverScope, now), request.LeaseRef); err != nil || got.Payload != nil {
 		t.Fatalf("clock correction revived the payload: %v", err)
 	}
 }
@@ -179,7 +186,7 @@ func TestTerminalPermanentlyRetiresSupersededPayload(t *testing.T) {
 	}
 	ack := permit.Scope
 	ack.Action = AckAction
-	if err := s.Acknowledge(ctx, proof(t, s, ack, now), result.Receipt); err != nil {
+	if err := s.Acknowledge(ctx, proof(t, s, ack, now), first.LeaseRef, result.Receipt); err != nil {
 		t.Fatal(err)
 	}
 	c.Fingerprint = result.Fingerprint

@@ -25,6 +25,12 @@ type LeaseRequest struct {
 	Proof
 	Origin, AccountID string
 	Recipient         [32]byte
+	Protocol          string
+	SenderKeyID       string
+	ManifestRootEpoch uint64
+	ManifestRootKeyID string
+	ManifestVersion   uint64
+	ManifestDigest    Digest
 }
 
 type TerminalRequest struct {
@@ -80,20 +86,52 @@ func readLease(ctx context.Context, tx *sql.Tx, operation string) (leaseRow, boo
 	return row, true, err
 }
 
-func leaseTuple(c connectionRow, scope Scope, recipient string) authproto.LeaseTuple {
-	return authproto.LeaseTuple{AccountID: c.AccountID, ClientID: c.ClientID, ConnectionID: c.ID,
+func leaseTuple(c connectionRow, scope Scope, recipient string, req LeaseRequest) authproto.LeaseTuple {
+	t := authproto.LeaseTuple{AccountID: c.AccountID, ClientID: c.ClientID, ConnectionID: c.ID,
 		ExpectedGeneration: generation(scope.Generation), OperationID: scope.OperationID, Origin: c.Origin,
 		RecipientKeyID: recipient, SigningKeyID: scope.KeyID}
+	if req.Protocol == authproto.LeaseProtocolV2 {
+		t.SenderKeyID, t.ManifestRootEpoch, t.ManifestRootKeyID = req.SenderKeyID,
+			strconv.FormatUint(req.ManifestRootEpoch, 10), req.ManifestRootKeyID
+		t.ManifestVersion, t.ManifestDigest = strconv.FormatUint(req.ManifestVersion, 10), base64.RawURLEncoding.EncodeToString(req.ManifestDigest[:])
+	}
+	return t
 }
 
 func (r leaseRow) matches(c connectionRow, scope Scope, ref LeaseRef) bool {
 	return authproto.Match(r.LeaseID, ref.LeaseID) && subtle.ConstantTimeCompare(r.digest[:], ref.LeaseDigest[:]) == 1 &&
-		r.Tuple() == leaseTuple(c, scope, r.RecipientKeyID)
+		r.matchesScope(c, scope)
+}
+
+func (r leaseRow) matchesScope(c connectionRow, scope Scope) bool {
+	t := r.Tuple()
+	return t.AccountID == c.AccountID && t.ClientID == c.ClientID && t.ConnectionID == c.ID &&
+		t.ExpectedGeneration == generation(scope.Generation) && t.OperationID == scope.OperationID &&
+		t.Origin == c.Origin && t.SigningKeyID == scope.KeyID
+}
+
+func boundLease(ctx context.Context, tx *sql.Tx, c connectionRow, scope Scope, ref LeaseRef) (leaseRow, error) {
+	lease, found, err := readLease(ctx, tx, scope.OperationID)
+	if err != nil {
+		return leaseRow{}, err
+	}
+	if !found || !lease.matches(c, scope, ref) {
+		return leaseRow{}, ErrConflict
+	}
+	return lease, nil
 }
 
 func (s *Local) IssueLease(ctx context.Context, req LeaseRequest) (authproto.RefreshLease, error) {
 	recipient, err := recovery.SenderKeyID(req.Recipient[:])
-	if err != nil || !validScope(req.Scope) || req.Action != LeaseAction || req.Generation == ^uint64(0) {
+	if err != nil || !validScope(req.Scope) || req.Action != LeaseAction || req.Generation == ^uint64(0) ||
+		(req.Protocol != "" && req.Protocol != authproto.LeaseProtocol && req.Protocol != authproto.LeaseProtocolV2) {
+		return authproto.RefreshLease{}, ErrInvalid
+	}
+	if req.Protocol == "" {
+		req.Protocol = authproto.LeaseProtocol
+	}
+	if req.Protocol == authproto.LeaseProtocolV2 && (!authproto.Valid(req.SenderKeyID) || req.ManifestRootEpoch == 0 ||
+		!authproto.Valid(req.ManifestRootKeyID) || req.ManifestVersion == 0 || req.ManifestDigest == (Digest{})) {
 		return authproto.RefreshLease{}, ErrInvalid
 	}
 	var out authproto.RefreshLease
@@ -105,7 +143,7 @@ func (s *Local) IssueLease(ctx context.Context, req LeaseRequest) (authproto.Ref
 		if !authproto.Match(c.Key.ID(), req.KeyID) || c.Origin != req.Origin || c.AccountID != req.AccountID {
 			return ErrConflict
 		}
-		tuple := leaseTuple(c, req.Scope, recipient)
+		tuple := leaseTuple(c, req.Scope, recipient, req)
 		row, found, err := readLease(ctx, tx, req.OperationID)
 		if err != nil {
 			return err
@@ -120,10 +158,28 @@ func (s *Local) IssueLease(ctx context.Context, req LeaseRequest) (authproto.Ref
 			out = row.RefreshLease
 			return nil
 		}
+		if req.Protocol == authproto.LeaseProtocolV2 {
+			current, err := readCurrentManifest(ctx, tx, req.ClientID, req.Origin)
+			if err != nil {
+				return err
+			}
+			if current.RootEpoch != req.ManifestRootEpoch || current.Version != req.ManifestVersion ||
+				current.RootKeyID != req.ManifestRootKeyID || subtle.ConstantTimeCompare(current.Digest[:], req.ManifestDigest[:]) != 1 {
+				return ErrConflict
+			}
+			if err := authorizeManifestSender(current, req.SenderKeyID, now,
+				now+authproto.LeaseClaimSeconds+dispatchLifetime+recoveryLifetime); err != nil {
+				return err
+			}
+		}
 		if c.Status != Active || c.Generation != req.Generation || c.RefreshExpires <= now {
 			return ErrConflict
 		}
-		out = authproto.NewRefreshLease(tuple, now)
+		if req.Protocol == authproto.LeaseProtocolV2 {
+			out = authproto.NewRefreshLeaseV2(tuple, now)
+		} else {
+			out = authproto.NewRefreshLease(tuple, now)
+		}
 		body, err := out.Canonical()
 		if err != nil {
 			return ErrUnavailable

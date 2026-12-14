@@ -22,6 +22,8 @@ type Broker struct {
 	cloudflareDev bool
 	github        *githubIssuer
 	enrollment    *Enrollment
+	refresh       *RefreshLeases
+	manifest      *ManifestService
 }
 
 func New(origin string) (*Broker, error) {
@@ -59,6 +61,26 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	switch {
+	case b.enrollment != nil && r.URL.Path == authproto.EnrollmentChallengePath:
+		b.protocolPOST(w, r, &authproto.EnrollmentChallenge{}, b.enrollment.Challenge)
+	case b.enrollment != nil && r.URL.Path == authproto.EnrollmentActivatePath:
+		b.protocolPOST(w, r, &authproto.EnrollmentActivation{}, b.enrollment.Activate)
+	case b.refresh != nil && r.URL.Path == RefreshLeasePath:
+		b.protocolPOST(w, r, &RefreshLeaseInput{}, b.refresh.Issue)
+	case b.refresh != nil && r.URL.Path == RefreshChallengePath:
+		b.protocolPOST(w, r, &RefreshChallengeInput{}, b.refresh.IssueChallenge)
+	case b.refresh != nil && r.URL.Path == RefreshRecoverPath:
+		b.protocolPOST(w, r, &RefreshTerminalInput{}, b.refresh.Recover)
+	case b.refresh != nil && r.URL.Path == RefreshAckPath:
+		b.protocolPOST(w, r, &RefreshAckInput{}, b.refresh.Ack)
+	case b.refresh != nil && r.URL.Path == RefreshTerminalPath:
+		b.protocolPOST(w, r, &RefreshTerminalInput{}, b.refresh.Terminal)
+	case b.refresh != nil && r.URL.Path == RefreshRotatePath:
+		b.protocolPOST(w, r, &RefreshRotateInput{}, b.rotate)
+	case b.manifest != nil && r.URL.Path == authproto.ManifestHeadPath:
+		b.protocolPOST(w, r, &ManifestHeadInput{}, b.manifestHead)
+	case b.manifest != nil && strings.HasPrefix(r.URL.Path, authproto.ManifestVersionPath):
+		b.manifestVersion(w, r)
 	case r.URL.Path == "/v1/github/transactions":
 		b.create(w, r)
 	case len(parts) == 5 && parts[0] == "v1" && parts[1] == "github" && parts[2] == "transactions" && authproto.Valid(parts[3]):

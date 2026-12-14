@@ -118,6 +118,22 @@ func (s *Local) IssueChallenge(ctx context.Context, req ChallengeRequest) (Chall
 		if !allows(c, req.Scope) {
 			return ErrConflict
 		}
+		if req.Origin != "" || req.AccountID != "" {
+			if req.Origin != c.Origin || req.AccountID != c.AccountID || req.Action == ActivateAction {
+				return ErrConflict
+			}
+			lease, found, err := readLease(ctx, tx, req.OperationID)
+			if err != nil {
+				return err
+			}
+			if found {
+				if !lease.matchesScope(c, req.Scope) {
+					return ErrConflict
+				}
+			} else if req.Action != LeaseAction || c.Status != Active || c.Generation != req.Generation || c.RefreshExpires <= now {
+				return ErrConflict
+			}
+		}
 		result, err := tx.ExecContext(ctx, `INSERT INTO challenge_replays (key_id,nonce,expires)
             VALUES (?,?,?) ON CONFLICT DO NOTHING`, req.KeyID, req.ClientNonce, req.Expires)
 		if err := one(result, err, ErrReplay); err != nil {
@@ -147,21 +163,28 @@ func (s *Local) Challenge(ctx context.Context, scope Scope, nonce string) (Chall
 	if !validScope(scope) || !authproto.Valid(nonce) {
 		return Challenge{}, ErrInvalid
 	}
-	out := Challenge{Scope: scope, Nonce: authproto.Nonce{Value: nonce}}
+	var out Challenge
 	err := s.guard(ctx, false, func(tx *sql.Tx, now int64) error {
-		err := tx.QueryRowContext(ctx, `SELECT client_nonce,issued,expires FROM challenges WHERE nonce=? AND
-            app=? AND connection=? AND key_id=? AND operation=? AND generation=? AND action=? AND expires>?`,
-			nonce, scope.ClientID, scope.ID, scope.KeyID, scope.OperationID, generation(scope.Generation), scope.Action, now).
-			Scan(&out.ClientNonce, &out.Nonce.Issued, &out.Nonce.Expires)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrReplay
-		}
+		var err error
+		out, err = readChallenge(ctx, tx, scope, nonce, now)
 		return err
 	})
 	if err != nil {
 		return Challenge{}, err
 	}
 	return out, nil
+}
+
+func readChallenge(ctx context.Context, tx *sql.Tx, scope Scope, nonce string, now int64) (Challenge, error) {
+	out := Challenge{Scope: scope, Nonce: authproto.Nonce{Value: nonce}}
+	err := tx.QueryRowContext(ctx, `SELECT client_nonce,issued,expires FROM challenges WHERE nonce=? AND
+		app=? AND connection=? AND key_id=? AND operation=? AND generation=? AND action=? AND expires>?`,
+		nonce, scope.ClientID, scope.ID, scope.KeyID, scope.OperationID, generation(scope.Generation), scope.Action, now).
+		Scan(&out.ClientNonce, &out.Nonce.Issued, &out.Nonce.Expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Challenge{}, ErrReplay
+	}
+	return out, err
 }
 
 func consume(ctx context.Context, tx *sql.Tx, proof Proof, now int64) error {
