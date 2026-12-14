@@ -21,7 +21,7 @@ type windowsVault struct{}
 
 // OpenLocal uses the current Windows user's credential vault and CNG provider.
 func OpenLocal() (*Store, error) {
-	return &Store{vault: windowsVault{}, keys: windowsKeys{}, lock: windowsProfileLock}, nil
+	return &Store{vault: windowsVault{}, keys: windowsKeys{}, lock: windowsProfileLock, protector: windowsDPAPI{}}, nil
 }
 
 // winCredential mirrors CREDENTIALW, including native pointer alignment.

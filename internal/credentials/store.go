@@ -39,9 +39,10 @@ type profileLock func(context.Context, string, func() error) error
 // Store exposes Windows-backed profiles without coupling them to an integration.
 // Create it with OpenLocal.
 type Store struct {
-	vault vault
-	keys  keyVault
-	lock  profileLock
+	vault     vault
+	keys      keyVault
+	lock      profileLock
+	protector operationKeyProtector
 }
 
 func target(id ProfileID) (string, error) {
