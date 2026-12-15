@@ -30,9 +30,9 @@ var (
 // ProfileID separates service registrations and local profiles.
 // Service and Name are case-insensitive. Registration is exact.
 type ProfileID struct {
-	Service      string
-	Registration string
-	Name         string
+	Service      string `json:"service"`
+	Registration string `json:"registration"`
+	Name         string `json:"name"`
 }
 
 // ValidProfileName reports whether name is an explicit local profile name.
@@ -56,6 +56,7 @@ type PendingRefresh struct {
 	ExpectedGeneration uint64
 	Stage              RefreshStage
 	PreparedAt         time.Time
+	Pin                OperationPin
 }
 
 type Profile struct {
@@ -70,6 +71,7 @@ type Profile struct {
 	RefreshExpires time.Time
 	Pending        *PendingRefresh
 	Enrollment     *Enrollment
+	Trust          *ManifestTrustState
 }
 
 type Enrollment struct {
@@ -106,6 +108,23 @@ func encodeProfile(p Profile) ([]byte, error) {
 			size += 2 + len(field)
 		}
 	}
+	var trustData, pinData string
+	if p.Trust != nil {
+		trustData = encodeMetadata(p.Trust)
+		if trustData == "" {
+			return nil, ErrInvalidProfile
+		}
+	}
+	if p.Pending != nil && p.Pending.Pin != (OperationPin{}) {
+		pinData = encodePin(p.Pending.Pin)
+		if pinData == "" {
+			return nil, ErrInvalidProfile
+		}
+	}
+	version3 := trustData != "" || pinData != ""
+	if version3 {
+		size += 4 + len(trustData) + len(pinData)
+	}
 	if size > maxBlob {
 		return nil, ErrInvalidProfile
 	}
@@ -113,6 +132,9 @@ func encodeProfile(p Profile) ([]byte, error) {
 	data = append(data, 'B', 'O', 'B', 'A', 1)
 	if p.Enrollment != nil {
 		data[4] = 2
+	}
+	if version3 {
+		data[4] = 3
 	}
 	for _, field := range fields {
 		data = appendField(data, field)
@@ -140,11 +162,19 @@ func encodeProfile(p Profile) ([]byte, error) {
 			data = append(data, 0)
 		}
 	}
+	if version3 {
+		data = appendField(data, trustData)
+		data = appendField(data, pinData)
+	}
+	if len(data) > maxBlob {
+		clear(data)
+		return nil, ErrInvalidProfile
+	}
 	return data, nil
 }
 
 func decodeProfile(data []byte) (Profile, error) {
-	if len(data) < 5 || len(data) > maxBlob || !bytes.HasPrefix(data, []byte("BOBA")) || (data[4] != 1 && data[4] != 2) {
+	if len(data) < 5 || len(data) > maxBlob || !bytes.HasPrefix(data, []byte("BOBA")) || (data[4] != 1 && data[4] != 2 && data[4] != 3) {
 		return Profile{}, ErrCorrupt
 	}
 	r := recordReader{data: data[5:]}
@@ -160,7 +190,7 @@ func decodeProfile(data []byte) (Profile, error) {
 			ExpectedGeneration: r.number(), PreparedAt: r.timestamp(),
 		}
 	}
-	if data[4] == 2 {
+	if data[4] >= 2 {
 		e := Enrollment{AppID: r.field(), KeyID: r.field()}
 		e.EnrollmentGrant = authproto.EnrollmentGrant{Origin: r.field(), ID: r.field(), Receipt: r.field(),
 			ProtocolKey: r.field(), Expires: int64(r.number())}
@@ -170,6 +200,23 @@ func decodeProfile(data []byte) (Profile, error) {
 		}
 		e.Active = active[0] == 1
 		p.Enrollment = &e
+	}
+	if data[4] == 3 {
+		trust, pin := r.field(), r.field()
+		if trust != "" {
+			p.Trust = new(ManifestTrustState)
+			if !decodeMetadata(trust, p.Trust) {
+				return Profile{}, ErrCorrupt
+			}
+		}
+		if pin != "" {
+			if p.Pending == nil || !decodePin(pin, &p.Pending.Pin) {
+				return Profile{}, ErrCorrupt
+			}
+		}
+		if trust == "" && pin == "" {
+			return Profile{}, ErrCorrupt
+		}
 	}
 	if r.invalid || len(r.data) != 0 || !validProfile(p) {
 		return Profile{}, ErrCorrupt
@@ -189,11 +236,23 @@ func validProfile(p Profile) bool {
 		p.AccessToken == p.RefreshToken || (!e.Active && (p.Generation != 0 || p.Pending != nil))) {
 		return false
 	}
+	if p.Trust != nil && !p.Trust.matches(p, p.Trust.Profile) {
+		return false
+	}
 	pending := p.Pending
 	if pending == nil {
 		return true
 	}
 	if !validText(pending.OperationID, 128) || !validText(pending.RecoveryKeyRef, 128) || !validTime(pending.PreparedAt) {
+		return false
+	}
+	if pending.Pin != (OperationPin{}) && (p.Trust == nil || !pending.Pin.valid(true) ||
+		pending.Pin.Trust.Profile != p.Trust.Profile || pending.Pin.Trust.ConnectionID != p.ConnectionID ||
+		pending.Pin.Trust.AccountID != p.AccountID || pending.Pin.Trust.Root != p.Trust.Root ||
+		pending.Pin.Trust.ProtocolKeyID != p.Trust.ProtocolKeyID || pending.Pin.Trust.SigningKeyID != p.Trust.SigningKeyID ||
+		pending.Pin.Trust.Head.Version() > p.Trust.Head.Version() ||
+		(pending.Pin.Trust.Head.Version() == p.Trust.Head.Version() && pending.Pin.Trust.Head != p.Trust.Head) ||
+		pending.Pin.OperationID != pending.OperationID || pending.Pin.Generation != pending.ExpectedGeneration) {
 		return false
 	}
 	switch pending.Stage {

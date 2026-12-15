@@ -93,9 +93,16 @@ func (s *Store) Read(ctx context.Context, id ProfileID) (Profile, error) {
 
 // Delete removes one profile under its cross-process lock. It preserves keys.
 func (s *Store) Delete(ctx context.Context, id ProfileID) error {
-	return s.WithProfile(ctx, id, func(edit *Edit) error {
-		edit.Delete()
-		return nil
+	name, err := target(id)
+	if err != nil {
+		return err
+	}
+	return s.lock(ctx, name, func() error {
+		// A later connect must not resume an explicitly disconnected stage.
+		if err := s.vault.delete(stageTarget(name)); err != nil && !errors.Is(err, ErrNotFound) {
+			return ErrVaultUnavailable
+		}
+		return sanitize(s.vault.delete(name), ErrVaultUnavailable)
 	})
 }
 
@@ -210,8 +217,8 @@ func (s *Store) WithProfile(ctx context.Context, id ProfileID, update func(*Edit
 }
 
 func enrollmentMatchesProfileID(p Profile, id ProfileID) bool {
-	return p.Enrollment == nil || (strings.EqualFold(id.Service, "github") &&
-		id.Registration == authproto.GitHubRegistration(p.Enrollment.AppID))
+	return (p.Trust == nil || p.Trust.matches(p, id)) && (p.Enrollment == nil || (strings.EqualFold(id.Service, "github") &&
+		id.Registration == authproto.GitHubRegistration(p.Enrollment.AppID)))
 }
 
 // ConnectProfile creates a signing key for an authorization attempt without
@@ -275,7 +282,19 @@ func cloneProfile(p Profile) Profile {
 	}
 	if p.Enrollment != nil {
 		enrollment := *p.Enrollment
+		if enrollment.ManifestTrust != nil {
+			root := *enrollment.ManifestTrust
+			enrollment.ManifestTrust = &root
+		}
+		if enrollment.ManifestHead != nil {
+			head := *enrollment.ManifestHead
+			enrollment.ManifestHead = &head
+		}
 		p.Enrollment = &enrollment
+	}
+	if p.Trust != nil {
+		trust := *p.Trust
+		p.Trust = &trust
 	}
 	return p
 }

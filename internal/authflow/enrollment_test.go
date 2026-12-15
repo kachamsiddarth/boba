@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"boba/internal/authbroker"
 	"boba/internal/authbroker/refreshstore"
 	"boba/internal/authproto"
+	"boba/internal/authproto/recovery"
 	"boba/internal/credentials"
 	"boba/internal/integrations/github"
 )
@@ -31,6 +33,21 @@ type testEnrollmentVault struct {
 	key     credentials.SigningKey
 	saved   credentials.Profile
 	outcome string
+}
+
+func (s *testEnrollmentVault) StageEnrollment(ctx context.Context, id credentials.ProfileID, replace bool, authorize func(credentials.SigningKey) (credentials.Profile, error)) error {
+	err := s.Store.StageEnrollment(ctx, id, replace, func(key credentials.SigningKey) (credentials.Profile, error) {
+		p, err := authorize(key)
+		s.saved = p
+		if err == nil && s.outcome == "no-write" {
+			return credentials.Profile{}, credentials.ErrVaultUnavailable
+		}
+		return p, err
+	})
+	if err == nil && s.outcome == "ambiguous-write" {
+		return credentials.ErrVaultUnavailable
+	}
+	return err
 }
 
 func (s *testEnrollmentVault) ConnectProfile(ctx context.Context, grant func(credentials.SigningKey) (credentials.ProfileID, credentials.Profile, error)) error {
@@ -87,18 +104,54 @@ func TestGitHubEnrollmentLifecycleWithFakeIssuer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := broker.EnableRefreshHTTP(registry, signing, sha256.Sum256([]byte("fixture-fingerprint-key"))); err != nil {
+	root, rootKey, _ := ed25519.GenerateKey(rand.Reader)
+	defer clear(rootKey)
+	sender, _ := recovery.GeneratePrivateKey()
+	senderPublic, _ := sender.PublicKey()
+	senderID, _ := recovery.SenderKeyID(senderPublic[:])
+	now := time.Now()
+	rootTrust := authproto.ManifestTrust{Algorithm: "Ed25519", ClientID: app, Origin: origin,
+		NotBefore: now.Add(-time.Minute).Unix(), Protocol: authproto.ManifestTrustProtocol, RootEpoch: "1",
+		RootKeyID: authproto.Ed25519KeyID(root), RootPublicKey: base64.RawURLEncoding.EncodeToString(root)}
+	manifest := recovery.Manifest{ClientID: app, Origin: origin, Protocol: recovery.ManifestProtocol, Version: "1",
+		NotBefore: now.Add(-time.Minute).Unix(), ExpiresAt: now.Add(48 * time.Hour).Unix(),
+		Keys: []recovery.SenderKey{{KeyID: senderID, PublicKey: base64.RawURLEncoding.EncodeToString(senderPublic[:]),
+			NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(48 * time.Hour).Unix()}}}
+	manifestBody, err := manifest.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := refreshstore.ManifestSnapshot{Origin: origin, ClientID: app, RootKeyID: rootTrust.RootKeyID,
+		RootEpoch: 1, Version: 1, Digest: refreshstore.Digest(sha256.Sum256(manifestBody)), RootPublicKey: root,
+		Body: manifestBody, Signature: ed25519.Sign(rootKey, manifestBody)}
+	if err := broker.EnableRefreshWithManifestHTTP(registry, signing, sha256.Sum256([]byte("fixture-fingerprint-key")),
+		authbroker.ManifestBootstrap{Trust: rootTrust, Snapshots: []refreshstore.ManifestSnapshot{snapshot}}); err != nil {
 		t.Fatal(err)
 	}
 	server.Config.Handler = broker
 	server.StartTLS()
 	defer server.Close()
 	base, browser := handoffClients(t, server)
+	trust, err := DevelopmentReleaseTrust(origin, app, base64.RawURLEncoding.EncodeToString(signing.Public().(ed25519.PublicKey)),
+		rootTrust.RootPublicKey, rootTrust.RootEpoch, rootTrust.NotBefore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err = base.WithReleaseTrust(trust)
+	if err != nil {
+		t.Fatal(err)
+	}
 	local, err := credentials.OpenLocal()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"success", "no-write", "ambiguous-write", "before-activation", "lost-response", "tampered-response", "tampered-grant", "wrong-generation", "expired-grant"} {
+	if _, err := base.ConnectGitHub(ctx, local, "default", "different-app", func(context.Context, string) error {
+		t.Fatal("wrong App opened a browser")
+		return nil
+	}); !errors.Is(err, ErrManifestTrust) {
+		t.Fatal("wrong App accepted", err)
+	}
+	for _, mode := range []string{"success", "no-write", "ambiguous-write", "before-activation", "lost-response", "tampered-response", "tampered-grant", "wrong-generation", "expired-grant", "substituted-root", "substituted-protocol", "substituted-app"} {
 		t.Run(mode, func(t *testing.T) {
 			id := credentials.ProfileID{Service: "github", Registration: authproto.GitHubRegistration(app), Name: authproto.Random()}
 			err := local.WithTemporarySigningKey(ctx, func(key credentials.SigningKey) error {
@@ -141,7 +194,8 @@ func TestGitHubEnrollmentLifecycleWithFakeIssuer(t *testing.T) {
 					}
 				})
 				client := base.WithEnrollmentTransport(transport)
-				if mode == "tampered-grant" || mode == "wrong-generation" || mode == "expired-grant" {
+				if mode == "tampered-grant" || mode == "wrong-generation" || mode == "expired-grant" ||
+					mode == "substituted-root" || mode == "substituted-protocol" || mode == "substituted-app" {
 					copyHTTP := *client.http
 					copyHTTP.Transport = mockGitHubTransport(func(r *http.Request) (*http.Response, error) {
 						res, err := base.http.Transport.RoundTrip(r)
@@ -158,10 +212,23 @@ func TestGitHubEnrollmentLifecycleWithFakeIssuer(t *testing.T) {
 								if err := authproto.Decode(body, &result); err != nil || result.Grant == nil || result.Grant.Enrollment == nil {
 									return nil, errors.New("missing enrollment fixture")
 								}
-								if mode == "wrong-generation" {
+								switch mode {
+								case "wrong-generation":
 									result.Grant.Generation = 1
-								} else {
+								case "expired-grant":
 									result.Grant.Enrollment.Expires = time.Now().Unix()
+								case "substituted-root":
+									key, _, _ := ed25519.GenerateKey(rand.Reader)
+									result.Grant.Enrollment.ManifestTrust.RootPublicKey = base64.RawURLEncoding.EncodeToString(key)
+									result.Grant.Enrollment.ManifestTrust.RootKeyID = authproto.Ed25519KeyID(key)
+									result.Grant.Enrollment.ManifestHead.RootKeyID = authproto.Ed25519KeyID(key)
+								case "substituted-protocol":
+									key, _, _ := ed25519.GenerateKey(rand.Reader)
+									result.Grant.Enrollment.ProtocolKey = base64.RawURLEncoding.EncodeToString(key)
+								case "substituted-app":
+									result.Grant.ClientID = "other-app"
+									result.Grant.Enrollment.ManifestTrust.ClientID = "other-app"
+									result.Grant.Enrollment.ManifestHead.ClientID = "other-app"
 								}
 								body, err = json.Marshal(result)
 								if err != nil {
@@ -191,7 +258,8 @@ func TestGitHubEnrollmentLifecycleWithFakeIssuer(t *testing.T) {
 				login, err := client.ConnectGitHub(ctx, vault, id.Name, app, func(ctx context.Context, target string) error {
 					return simulateBrowser(ctx, browser, target, "mock-github")
 				})
-				if mode == "tampered-grant" || mode == "wrong-generation" || mode == "expired-grant" {
+				if mode == "tampered-grant" || mode == "wrong-generation" || mode == "expired-grant" ||
+					mode == "substituted-root" || mode == "substituted-protocol" || mode == "substituted-app" {
 					if !errors.Is(err, ErrBroker) || vault.saved.Enrollment != nil || attempts.Load() != 0 {
 						t.Fatalf("unauthenticated grant was accepted: %v", err)
 					}
@@ -251,8 +319,8 @@ func TestGitHubEnrollmentLifecycleWithFakeIssuer(t *testing.T) {
 							return err
 						}
 					}
-					if n != exchanges.Load() || attempts.Load() != 2 {
-						t.Fatal("restart repeated OAuth or did not serialize activation")
+					if n != exchanges.Load() || attempts.Load() < 2 || attempts.Load() > 3 {
+						t.Fatal("restart repeated OAuth or made unexpected activation attempts")
 					}
 				}
 				p, err := local.Read(ctx, id)

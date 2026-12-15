@@ -6,14 +6,17 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"boba/internal/authproto"
 	"boba/internal/authproto/recovery"
@@ -22,7 +25,8 @@ import (
 const (
 	operationKeyNamespace = "Boba/operation-keys/v1/"
 	operationKeyVersion   = "BORK\x01"
-	maxOperationRecord    = 512
+	operationKeyVersion2  = "BORK\x02"
+	maxOperationRecord    = 2048
 )
 
 var (
@@ -42,6 +46,7 @@ type operationKeyProtector interface {
 // OperationKeyBinding comes from trusted local operation state. RetainUntil is a
 // Unix-second retention bound, never a local authorization to delete the key.
 type OperationKeyBinding struct {
+	Pin                              OperationPin
 	Profile                          ProfileID
 	AppID, ConnectionID, OperationID string
 	ExpectedGeneration               uint64
@@ -121,6 +126,17 @@ func (b OperationKeyBinding) canonical() (OperationKeyBinding, error) {
 	if _, err := recovery.SenderKeyID(b.RecipientPublic[:]); err != nil {
 		return OperationKeyBinding{}, ErrOperationKeyInvalid
 	}
+	if b.Pin != (OperationPin{}) {
+		recipient, _ := recovery.SenderKeyID(b.RecipientPublic[:])
+		bound := b.Pin.LeaseDigest != ""
+		maxRecovery, _ := strconv.ParseInt(b.Pin.Lease.MaxRecoveryExpires, 10, 64)
+		if !b.Pin.valid(bound) || b.Pin.Trust.Profile != b.Profile || b.Pin.Trust.Root.ClientID != b.AppID ||
+			b.Pin.Trust.ConnectionID != b.ConnectionID || b.Pin.OperationID != b.OperationID ||
+			b.Pin.Generation != b.ExpectedGeneration || b.Pin.RecipientKeyID != recipient ||
+			(bound && b.RetainUntil < maxRecovery) {
+			return OperationKeyBinding{}, ErrOperationKeyInvalid
+		}
+	}
 	return b, nil
 }
 
@@ -137,14 +153,22 @@ func (b OperationKeyBinding) target() string {
 }
 
 func encodeOperationKey(b OperationKeyBinding, raw []byte) []byte {
-	data := b.identityBytes(append(make([]byte, 0, maxOperationRecord), operationKeyVersion...))
+	version := operationKeyVersion
+	if b.Pin != (OperationPin{}) {
+		version = operationKeyVersion2
+	}
+	data := b.identityBytes(append(make([]byte, 0, maxOperationRecord), version...))
 	data = append(data, b.RecipientPublic[:]...)
 	data = binary.BigEndian.AppendUint64(data, uint64(b.RetainUntil))
+	if b.Pin != (OperationPin{}) {
+		data = appendField(data, encodePin(b.Pin))
+	}
 	return append(data, raw...)
 }
 
 func decodeOperationKey(data []byte, expected OperationKeyBinding) (recovery.PrivateKey, error) {
-	if len(data) > maxOperationRecord || !bytes.HasPrefix(data, []byte(operationKeyVersion)) {
+	v2 := bytes.HasPrefix(data, []byte(operationKeyVersion2))
+	if len(data) > maxOperationRecord || (!v2 && !bytes.HasPrefix(data, []byte(operationKeyVersion))) {
 		return recovery.PrivateKey{}, ErrOperationKeyCorrupt
 	}
 	r := recordReader{data: data[len(operationKeyVersion):]}
@@ -152,6 +176,9 @@ func decodeOperationKey(data []byte, expected OperationKeyBinding) (recovery.Pri
 		ConnectionID: r.field(), OperationID: r.field(), ExpectedGeneration: r.number()}
 	copy(got.RecipientPublic[:], r.take(32))
 	got.RetainUntil = int64(r.number())
+	if v2 && !decodePin(r.field(), &got.Pin) {
+		return recovery.PrivateKey{}, ErrOperationKeyCorrupt
+	}
 	raw := r.take(32)
 	if r.invalid || len(r.data) != 0 || got != expected {
 		return recovery.PrivateKey{}, ErrOperationKeyCorrupt
@@ -209,6 +236,12 @@ func (s *Store) CreateOperationKey(ctx context.Context, binding OperationKeyBind
 		if current.ConnectionID != b.ConnectionID || current.Generation != b.ExpectedGeneration || current.Pending != nil {
 			return ErrOperationKeyInvalid
 		}
+		if current.Trust != nil && b.Pin == (OperationPin{}) {
+			return ErrOperationKeyInvalid
+		}
+		if b.Pin != (OperationPin{}) && (current.Trust == nil || *current.Trust != b.Pin.Trust) {
+			return ErrOperationKeyInvalid
+		}
 		existing, err := s.readProtectedKey(name)
 		clear(existing)
 		if err == nil {
@@ -219,6 +252,9 @@ func (s *Store) CreateOperationKey(ctx context.Context, binding OperationKeyBind
 		}
 		plain := encodeOperationKey(b, m.raw[:])
 		defer clear(plain)
+		if len(plain) > maxOperationRecord {
+			return ErrOperationKeySize
+		}
 		protected, err := s.protector.protect(plain, []byte(name))
 		defer clear(protected)
 		if errors.Is(err, ErrOperationKeySize) {
@@ -232,6 +268,130 @@ func (s *Store) CreateOperationKey(ctx context.Context, binding OperationKeyBind
 		}
 		return sanitize(s.vault.replace(name, protected), ErrVaultUnavailable)
 	})
+}
+
+// RecordOperationPin publishes the journal only after checking the protected
+// key and exact bound lease under the profile mutex. It never dispatches.
+func (s *Store) RecordOperationPin(ctx context.Context, binding OperationKeyBinding, at time.Time) error {
+	return s.withOperationKey(ctx, binding, func(b OperationKeyBinding, profile, name string) error {
+		if !b.Pin.valid(true) || !validTime(at) {
+			return ErrOperationKeyInvalid
+		}
+		current, err := s.read(profile)
+		if err != nil {
+			return err
+		}
+		if current.Trust == nil || *current.Trust != b.Pin.Trust || current.ConnectionID != b.ConnectionID ||
+			current.Generation != b.ExpectedGeneration {
+			return ErrOperationKeyInvalid
+		}
+		if current.Pending != nil {
+			if current.Pending.Pin == b.Pin && current.Pending.RecoveryKeyRef == name &&
+				current.Pending.OperationID == b.OperationID {
+				return nil
+			}
+			return ErrConnectionMismatch
+		}
+		protected, err := s.readProtectedKey(name)
+		defer clear(protected)
+		if err != nil {
+			return err
+		}
+		if _, err := s.openOperationKey(b, name, protected); err != nil {
+			return err
+		}
+		current.Pending = &PendingRefresh{OperationID: b.OperationID, RecoveryKeyRef: name,
+			ExpectedGeneration: b.ExpectedGeneration, Stage: RefreshPrepared, PreparedAt: at, Pin: b.Pin}
+		data, err := encodeProfile(current)
+		if err != nil {
+			return err
+		}
+		defer clear(data)
+		if err := s.vault.replace(profile, data); err != nil {
+			got, readErr := s.vault.read(profile)
+			defer clear(got)
+			if readErr != nil || !bytes.Equal(got, data) {
+				return ErrVaultUnavailable
+			}
+		}
+		return nil
+	})
+}
+
+// BindOperationLease replaces the protected record once with the exact
+// verified lease. The caller must authenticate the broker response first.
+// An identical retry reconciles an ambiguous vault write.
+func (s *Store) BindOperationLease(ctx context.Context, binding OperationKeyBinding, lease authproto.RefreshLease) (OperationKeyBinding, error) {
+	b, err := binding.canonical()
+	if err != nil || b.Pin == (OperationPin{}) || b.Pin.LeaseDigest != "" {
+		return OperationKeyBinding{}, ErrOperationKeyInvalid
+	}
+	digest, err := lease.Digest()
+	if err != nil {
+		return OperationKeyBinding{}, ErrOperationKeyInvalid
+	}
+	next := b
+	next.Pin.Lease, next.Pin.LeaseDigest = lease, base64.RawURLEncoding.EncodeToString(digest[:])
+	if _, err := next.canonical(); err != nil {
+		return OperationKeyBinding{}, err
+	}
+	err = s.withOperationKey(ctx, b, func(_ OperationKeyBinding, profile, name string) error {
+		current, err := s.read(profile)
+		if err != nil {
+			return err
+		}
+		if current.Trust == nil || *current.Trust != b.Pin.Trust || current.ConnectionID != b.ConnectionID ||
+			current.Generation != b.ExpectedGeneration {
+			return ErrOperationKeyInvalid
+		}
+		protected, err := s.readProtectedKey(name)
+		defer clear(protected)
+		if err != nil {
+			return err
+		}
+		plain, err := s.protector.unprotect(protected, []byte(name))
+		defer clear(plain)
+		if err != nil {
+			return ErrOperationProtection
+		}
+		if _, err := decodeOperationKey(plain, next); err == nil {
+			return nil
+		}
+		if _, err := decodeOperationKey(plain, b); err != nil {
+			return err
+		}
+		if len(plain) < 32 {
+			return ErrOperationKeyCorrupt
+		}
+		updated := encodeOperationKey(next, plain[len(plain)-32:])
+		defer clear(updated)
+		if len(updated) > maxOperationRecord {
+			return ErrOperationKeySize
+		}
+		sealed, err := s.protector.protect(updated, []byte(name))
+		defer clear(sealed)
+		if err != nil || len(sealed) == 0 {
+			return ErrOperationProtection
+		}
+		if len(sealed) > maxBlob {
+			return ErrOperationKeySize
+		}
+		if err := s.vault.replace(name, sealed); err != nil {
+			got, readErr := s.readProtectedKey(name)
+			defer clear(got)
+			if readErr != nil {
+				return ErrVaultUnavailable
+			}
+			if _, err := s.openOperationKey(next, name, got); err != nil {
+				return ErrVaultUnavailable
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return OperationKeyBinding{}, err
+	}
+	return next, nil
 }
 
 func (s *Store) readProtectedKey(name string) ([]byte, error) {

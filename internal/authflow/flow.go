@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"boba/internal/authproto"
-	"boba/internal/credentials"
 )
 
 var (
@@ -30,6 +29,7 @@ type Client struct {
 	origin         string
 	http           *http.Client
 	enrollmentHTTP *http.Client
+	trust          *ReleaseTrust
 }
 
 // NewClient requires an explicitly selected, TLS-validated broker origin.
@@ -38,6 +38,16 @@ func NewClient(origin string, transport http.RoundTripper) (*Client, error) {
 	u, err := authproto.Origin(origin)
 	if err != nil {
 		return nil, errors.New("provide a canonical HTTPS development broker origin")
+	}
+	if transport == nil {
+		base, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			return nil, ErrBroker
+		}
+		t := base.Clone()
+		t.DisableCompression = true
+		t.MaxResponseHeaderBytes = 8192
+		transport = t
 	}
 	return &Client{origin: u.String(), http: &http.Client{Transport: transport, Timeout: 8 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
@@ -50,62 +60,15 @@ func (c *Client) Connect(ctx context.Context, signer authproto.Signer, launch fu
 }
 
 type ProfileConnector interface {
-	ConnectProfile(context.Context, func(credentials.SigningKey) (credentials.ProfileID, credentials.Profile, error)) error
+	stagedProfiles
 }
 
 // ConnectGitHub reports the account only after its complete profile commits.
-func (c *Client) ConnectGitHub(ctx context.Context, store ProfileConnector, profileName, clientID string, launch func(context.Context, string) error) (string, error) {
-	id := credentials.ProfileID{Service: "github", Registration: authproto.GitHubRegistration(clientID), Name: profileName}
-	var enrolled enrollmentProfiles
-	if c.enrollmentHTTP != nil {
-		var ok bool
-		enrolled, ok = store.(enrollmentProfiles)
-		if !ok || !authproto.ValidGitHubClientID(clientID) {
-			return "", ErrEnrollment
-		}
-		login, err := c.ResumeEnrollment(ctx, enrolled, id)
-		if !errors.Is(err, credentials.ErrNotFound) {
-			return login, err
-		}
+func (c *Client) ConnectGitHub(ctx context.Context, store ProfileConnector, profileName, clientID string, launch func(context.Context, string) error, replace ...bool) (string, error) {
+	if c.trust == nil || store == nil || len(replace) > 1 {
+		return "", ErrManifestTrust
 	}
-	var login string
-	var expected credentials.Profile
-	err := store.ConnectProfile(ctx, func(key credentials.SigningKey) (credentials.ProfileID, credentials.Profile, error) {
-		var grant authproto.GitHubGrant
-		err := c.handoff(ctx, key, launch, func(value authproto.GitHubGrant) { grant = value })
-		if err != nil {
-			return credentials.ProfileID{}, credentials.Profile{}, err
-		}
-		if clientID != "" && grant.ClientID != clientID {
-			return credentials.ProfileID{}, credentials.Profile{}, errors.New("the broker used a different GitHub App than the selected application")
-		}
-		if (grant.Enrollment != nil) != (enrolled != nil) {
-			return credentials.ProfileID{}, credentials.Profile{}, ErrEnrollment
-		}
-		login = grant.Login
-		expected = credentials.Profile{
-			AccountID: grant.AccountID, AccountLogin: grant.Login, ConnectionID: grant.ConnectionID, Generation: grant.Generation,
-			SigningKey:  key.Reference(),
-			AccessToken: grant.AccessToken, RefreshToken: grant.RefreshToken, AccessExpires: time.Unix(grant.AccessExpires, 0),
-			RefreshExpires: time.Unix(grant.RefreshExpires, 0),
-		}
-		if grant.Enrollment != nil {
-			expected.Enrollment = &credentials.Enrollment{EnrollmentGrant: *grant.Enrollment, AppID: grant.ClientID, KeyID: grant.KeyID}
-		}
-		id.Registration = authproto.GitHubRegistration(grant.ClientID)
-		return id, expected, nil
-	})
-	if enrolled != nil && expected.Enrollment != nil && (err == nil || errors.Is(err, credentials.ErrVaultUnavailable) || errors.Is(err, credentials.ErrLockUnavailable)) {
-		account, reconcileErr := c.resumeEnrollment(ctx, enrolled, id, &expected)
-		if err != nil && errors.Is(reconcileErr, credentials.ErrNotFound) {
-			return "", err
-		}
-		return account, reconcileErr
-	}
-	if err != nil {
-		return "", err
-	}
-	return login, nil
+	return c.connectTrusted(ctx, store, profileName, clientID, launch, len(replace) == 1 && replace[0])
 }
 
 func (c *Client) handoff(ctx context.Context, signer authproto.Signer, launch func(context.Context, string) error, accept func(authproto.GitHubGrant)) error {
@@ -274,9 +237,14 @@ func (c *Client) signedOperation(ctx context.Context, id, operation, secret stri
 		return authproto.Sign(r, data, signer, key, nonce)
 	}, &result, func(r *http.Response, raw, request []byte) bool {
 		if result.Grant == nil || result.Grant.Enrollment == nil {
-			return true
+			return c.trust == nil || result.Status != "connected"
 		}
 		meta := result.Grant.Enrollment
+		if c.trust != nil && (!c.trust.valid(c.origin, result.Grant.ClientID) ||
+			meta.ProtocolKey != c.trust.ProtocolKey || meta.ManifestTrust == nil ||
+			*meta.ManifestTrust != c.trust.ManifestRoot || meta.ManifestHead == nil) {
+			return false
+		}
 		return operation == "redeem" && meta.Valid() && meta.Origin == c.origin && time.Now().Unix() < meta.Expires &&
 			authproto.VerifyLeaseResponse(meta.PublicKey(), r.StatusCode, r.Header, raw, request,
 				c.origin+path+"/"+operation, authproto.EnrollmentGrantTag, time.Now().Unix())
@@ -291,7 +259,7 @@ func (c *Client) post(ctx context.Context, path string, input any, sign func(*ht
 func (c *Client) postVerified(ctx context.Context, client *http.Client, path string, input any, sign func(*http.Request, []byte) error,
 	result any, verify func(*http.Response, []byte, []byte) bool) error {
 	encode := json.Marshal
-	if path == authproto.EnrollmentChallengePath || path == authproto.EnrollmentActivatePath {
+	if path == authproto.EnrollmentChallengePath || path == authproto.EnrollmentActivatePath || path == authproto.ManifestHeadPath {
 		encode = authproto.CanonicalProtocolJSON
 	}
 	data, err := encode(input)
@@ -333,9 +301,16 @@ func (c *Client) postVerified(ctx context.Context, client *http.Client, path str
 	if !authproto.ExactHeader(response.Header, "Content-Type", "application/json") {
 		return ErrBroker
 	}
+	if c.trust != nil && (response.Uncompressed || len(response.Header.Values("Content-Encoding")) != 0) {
+		return ErrBroker
+	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, authproto.MaxJSON+1))
 	defer clear(raw)
-	if err != nil || len(raw) > authproto.MaxJSON || authproto.Decode(raw, result) != nil || (verify != nil && !verify(response, raw, data)) {
+	decode := authproto.Decode
+	if path == authproto.EnrollmentChallengePath || path == authproto.EnrollmentActivatePath || path == authproto.ManifestHeadPath {
+		decode = authproto.DecodeCanonicalProtocol
+	}
+	if err != nil || len(raw) > authproto.MaxJSON || decode(raw, result) != nil || (verify != nil && !verify(response, raw, data)) {
 		return ErrBroker
 	}
 	return nil

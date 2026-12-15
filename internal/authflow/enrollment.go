@@ -17,8 +17,8 @@ type enrollmentProfiles interface {
 	OpenSigningKey(context.Context, credentials.KeyRef) (credentials.SigningKey, error)
 }
 
-// WithEnrollmentTransport enables the enrollment lifecycle for callers with
-// an authenticated activation transport. The browser transport stays intact.
+// WithEnrollmentTransport overrides the transport for an already trusted
+// enrollment client, primarily for isolated tests.
 func (c *Client) WithEnrollmentTransport(transport http.RoundTripper) *Client {
 	copy := *c
 	if transport != nil {
@@ -29,74 +29,14 @@ func (c *Client) WithEnrollmentTransport(transport http.RoundTripper) *Client {
 
 // ResumeEnrollment reconciles a saved enrollment without opening a browser.
 func (c *Client) ResumeEnrollment(ctx context.Context, store enrollmentProfiles, id credentials.ProfileID) (string, error) {
-	return c.resumeEnrollment(ctx, store, id, nil)
-}
-
-func sameEnrollmentProfile(a, b credentials.Profile) bool {
-	return a.Enrollment != nil && b.Enrollment != nil && *a.Enrollment == *b.Enrollment &&
-		a.AccountID == b.AccountID && a.AccountLogin == b.AccountLogin && a.ConnectionID == b.ConnectionID &&
-		a.SigningKey == b.SigningKey && a.Generation == b.Generation && a.AccessToken == b.AccessToken &&
-		a.RefreshToken == b.RefreshToken && a.AccessExpires.Equal(b.AccessExpires) && a.RefreshExpires.Equal(b.RefreshExpires)
-}
-
-func (c *Client) resumeEnrollment(ctx context.Context, store enrollmentProfiles, id credentials.ProfileID, expected *credentials.Profile) (string, error) {
-	if c.enrollmentHTTP == nil {
+	if c.trust == nil {
+		return "", ErrManifestTrust
+	}
+	staged, ok := store.(stagedProfiles)
+	if !ok {
 		return "", ErrEnrollment
 	}
-	var resultErr error
-	var updated credentials.Profile
-	var login string
-	err := store.WithProfile(ctx, id, func(edit *credentials.Edit) error {
-		p, err := edit.Current()
-		switch {
-		case err != nil:
-			resultErr = err
-			return nil
-		case p.Enrollment == nil:
-			return credentials.ErrConnectionMismatch
-		case p.Enrollment.Origin != c.origin || authproto.GitHubRegistration(p.Enrollment.AppID) != id.Registration:
-			return credentials.ErrConnectionMismatch
-		case expected != nil && !sameEnrollmentProfile(p, *expected):
-			return credentials.ErrConnectionMismatch
-		}
-		if p.Enrollment.Active {
-			login = p.AccountLogin
-			return nil
-		}
-		bounded, cancel := context.WithTimeout(ctx, c.enrollmentHTTP.Timeout)
-		defer cancel()
-		if err := c.activate(bounded, store, p); err != nil {
-			resultErr = err
-			return nil
-		}
-		p.Enrollment.Active = true
-		updated = p
-		edit.Replace(p)
-		login = p.AccountLogin
-		return nil
-	})
-	if err != nil {
-		if updated.Enrollment == nil || (!errors.Is(err, credentials.ErrVaultUnavailable) && !errors.Is(err, credentials.ErrLockUnavailable)) {
-			return "", err
-		}
-		// A failed vault call may still have written the active record. Reread
-		// under the mutex, and do not send another activation in this attempt.
-		confirmed := false
-		check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer cancel()
-		checkErr := store.WithProfile(check, id, func(edit *credentials.Edit) error {
-			p, readErr := edit.Current()
-			confirmed = readErr == nil && sameEnrollmentProfile(p, updated)
-			return nil
-		})
-		if checkErr != nil || !confirmed {
-			return "", ErrEnrollment
-		}
-	}
-	if resultErr != nil {
-		return "", resultErr
-	}
-	return login, nil
+	return c.resumeTrusted(ctx, staged, id)
 }
 
 func (c *Client) activate(ctx context.Context, store enrollmentProfiles, p credentials.Profile) error {

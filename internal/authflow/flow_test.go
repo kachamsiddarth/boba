@@ -295,68 +295,15 @@ func TestConnectDetectsBrokerShutdownWhileWaiting(t *testing.T) {
 	}
 }
 
-type failingProfileConnector struct {
-	store    *credentials.Store
-	received bool
-}
-
-func (f *failingProfileConnector) ConnectProfile(ctx context.Context, authorize func(credentials.SigningKey) (credentials.ProfileID, credentials.Profile, error)) error {
-	return f.store.WithTemporarySigningKey(ctx, func(key credentials.SigningKey) error {
-		id, profile, err := authorize(key)
-		if err != nil {
-			return err
-		}
-		f.received = id.Name == "work" && id.Registration == "github.com/fixture-app" &&
-			profile.AccountID == "42" && profile.AccessToken == "ghu_fixture" && profile.RefreshToken == "ghr_fixture"
-		return credentials.ErrVaultUnavailable
-	})
-}
-
-func TestMockGitHubHandoffDoesNotReportSuccessAfterVaultFailure(t *testing.T) {
-	if os.Getenv("BOBA_TEST_WINDOWS_CREDENTIALS") != "1" {
-		t.Skip("enable the disposable Windows CNG integration tests")
-	}
-	store, err := credentials.OpenLocal()
+func TestGitHubConnectRequiresReleaseTrust(t *testing.T) {
+	client, err := NewClient("https://broker.example", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewUnstartedServer(nil)
-	origin := "https://" + server.Listener.Addr().String()
-	broker, err := authbroker.NewGitHub(origin, "fixture-app", "fixture-secret-only-in-test", false,
-		mockGitHubTransport(func(r *http.Request) (*http.Response, error) {
-			var data string
-			switch r.URL.String() {
-			case "https://github.com/login/oauth/access_token":
-				data = `{"access_token":"ghu_fixture","refresh_token":"ghr_fixture","expires_in":300,"refresh_token_expires_in":6000,"token_type":"bearer"}`
-			case "https://api.github.com/user":
-				data = `{"id":42,"login":"octocat"}`
-			default:
-				return nil, errors.New("unexpected upstream endpoint")
-			}
-			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data))}, nil
-		}))
-	if err != nil {
+	_, err = client.ConnectGitHub(context.Background(), nil, "work", "fixture-app",
+		func(context.Context, string) error { t.Fatal("untrusted broker opened a browser"); return nil })
+	if !errors.Is(err, ErrManifestTrust) {
 		t.Fatal(err)
-	}
-	server.Config.Handler = broker
-	server.StartTLS()
-	t.Cleanup(server.Close)
-	client, browser := handoffClients(t, server)
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
-	vault := &failingProfileConnector{store: store}
-	login, err := client.ConnectGitHub(ctx, vault, "work", "fixture-app", func(ctx context.Context, address string) error {
-		return simulateBrowser(ctx, browser, address, "mock-github")
-	})
-	if !vault.received || login != "" || !errors.Is(err, credentials.ErrVaultUnavailable) {
-		t.Fatalf("connect reported an incorrect save outcome: %v", err)
-	}
-	vault.received = false
-	login, err = client.ConnectGitHub(ctx, vault, "work", "different-app", func(ctx context.Context, address string) error {
-		return simulateBrowser(ctx, browser, address, "mock-github")
-	})
-	if vault.received || login != "" || err == nil || !strings.Contains(err.Error(), "different GitHub App") {
-		t.Fatal("connect accepted a grant for the wrong GitHub App")
 	}
 }
 

@@ -25,7 +25,7 @@ func (b *Broker) manifestHead(r *http.Request, body []byte) (SignedRefreshRespon
 	request := in.ManifestHeadRequest
 	id := refreshstore.ConnectionID{ClientID: request.ClientID, ID: request.ConnectionID}
 	connection, err := b.refresh.store.Connection(r.Context(), id)
-	if err != nil || connection.Status != refreshstore.Active || connection.Origin != b.origin.String() ||
+	if err != nil || (connection.Status != refreshstore.Active && connection.Status != refreshstore.EnrollmentPending) || connection.Origin != b.origin.String() ||
 		connection.AccountID != request.AccountID || connection.Generation != mustGeneration(request.ExpectedGeneration) ||
 		!authproto.Match(connection.Key.ID(), request.SigningKeyID) {
 		return SignedRefreshResponse{}, authproto.ErrRequest
@@ -33,7 +33,8 @@ func (b *Broker) manifestHead(r *http.Request, body []byte) (SignedRefreshRespon
 	clientNonce := authproto.Nonce{Value: request.RequestNonce, Issued: request.Issued, Expires: request.Expires}
 	var issuedAt int64
 	err = b.refresh.store.WithLeaseAuthority(r.Context(), func(now int64) error {
-		if now >= clientNonce.Expires || !authproto.VerifyChallengeRequest(r, body, b.origin.String()+authproto.ManifestHeadPath,
+		if (connection.Status == refreshstore.EnrollmentPending && (connection.Generation != 0 || now >= connection.EnrollmentExpires)) ||
+			now >= clientNonce.Expires || !authproto.VerifyChallengeRequest(r, body, b.origin.String()+authproto.ManifestHeadPath,
 			connection.Key, clientNonce, time.Unix(now, 0)) {
 			return refreshstore.ErrInvalid
 		}

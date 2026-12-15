@@ -101,18 +101,6 @@ func TestManifestBootstrapHeadAndExactVersionHTTP(t *testing.T) {
 		grant.Enrollment.ManifestHead == nil || grant.Enrollment.ManifestTrust.RootKeyID == authproto.Ed25519KeyID(grant.Enrollment.PublicKey()) {
 		t.Fatal("enrollment grant omitted or conflated independent manifest trust")
 	}
-	connectionID := refreshstore.ConnectionID{ClientID: app, ID: grant.ConnectionID}
-	scope := refreshstore.Scope{ConnectionID: connectionID, KeyID: clientPublic.ID(),
-		OperationID: grant.Enrollment.ID, Action: refreshstore.ActivateAction}
-	challenge, err := store.IssueChallenge(ctx, refreshstore.ChallengeRequest{Scope: scope, ClientNonce: authproto.Random(),
-		Created: now.Unix(), Expires: now.Add(time.Minute).Unix()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Activate(ctx, refreshstore.Proof{Scope: scope, Nonce: challenge.Nonce}, sha256.Sum256([]byte(grant.Enrollment.Receipt))); err != nil {
-		t.Fatalf("activate fixture connection: %v", err)
-	}
-
 	request := authproto.ManifestHeadRequest{AccountID: account, ClientID: app, ConnectionID: grant.ConnectionID,
 		ExpectedGeneration: "0", Expires: now.Add(time.Minute).Unix(), Issued: now.Unix(), Origin: origin,
 		RequestNonce: authproto.Random(), SigningKeyID: clientPublic.ID()}
@@ -137,6 +125,22 @@ func TestManifestBootstrapHeadAndExactVersionHTTP(t *testing.T) {
 	var response authproto.ManifestHeadResponse
 	if err := authproto.DecodeCanonicalProtocol(headResponse.Body.Bytes(), &response); err != nil || !response.ValidFor(request, now.Unix()) || response.ManifestHead != *grant.Enrollment.ManifestHead {
 		t.Fatalf("head response did not match enrollment bootstrap: %v", err)
+	}
+	// The pending connection can read its authenticated head before activation.
+	// This does not grant refresh authority.
+	connectionID := refreshstore.ConnectionID{ClientID: app, ID: grant.ConnectionID}
+	scope := refreshstore.Scope{ConnectionID: connectionID, KeyID: clientPublic.ID(),
+		OperationID: grant.Enrollment.ID, Action: refreshstore.ActivateAction}
+	challenge, err := store.IssueChallenge(ctx, refreshstore.ChallengeRequest{Scope: scope, ClientNonce: authproto.Random(),
+		Created: now.Unix(), Expires: now.Add(time.Minute).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Activate(ctx, refreshstore.Proof{Scope: scope, Nonce: challenge.Nonce}, sha256.Sum256([]byte(grant.Enrollment.Receipt))); err != nil {
+		t.Fatalf("activate fixture connection: %v", err)
+	}
+	if got := serveManifestRequest(t, broker, headReq, requestBody); got.Code != http.StatusOK {
+		t.Fatalf("active connection head rejected: %d", got.Code)
 	}
 	changedRequest := request
 	changedRequest.RequestNonce = authproto.Random()

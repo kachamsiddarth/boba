@@ -87,6 +87,11 @@ func githubConnectCommand(load func() (config.GitHub, error), authorize func(*co
 	})
 	connect.Flags().StringVar(&origin, "broker", "", "Override the trusted HTTPS broker origin for development")
 	connect.Flags().BoolVar(&fake, "dev-fake-issuer", false, "development only: test browser handoff without connecting GitHub")
+	connect.Flags().Bool("replace", false, "Request replacement of the selected profile after confirmation")
+	connect.Flags().String("dev-protocol-key", "", "Development only: out-of-band broker Ed25519 public key (base64url)")
+	connect.Flags().String("dev-manifest-root", "", "Development only: out-of-band manifest Ed25519 root (base64url)")
+	connect.Flags().String("dev-root-epoch", "", "Development only: manifest root epoch")
+	connect.Flags().Int64("dev-root-not-before", 0, "Development only: root validity start in Unix seconds")
 	return connect
 }
 
@@ -108,6 +113,40 @@ func connectGitHub(cmd *cobra.Command, cfg config.GitHub, broker string, fake bo
 	if outcome != permissions.Approved {
 		return errors.New("browser handoff requires explicit interactive consent")
 	}
+	if !fake {
+		var trust authflow.ReleaseTrust
+		flags := cmd.Flags()
+		if flags.Changed("dev-protocol-key") || flags.Changed("dev-manifest-root") ||
+			flags.Changed("dev-root-epoch") || flags.Changed("dev-root-not-before") {
+			protocol, _ := flags.GetString("dev-protocol-key")
+			root, _ := flags.GetString("dev-manifest-root")
+			epoch, _ := flags.GetString("dev-root-epoch")
+			notBefore, _ := flags.GetInt64("dev-root-not-before")
+			trust, err = authflow.DevelopmentReleaseTrust(broker, cfg.EffectiveClientID(), protocol, root, epoch, notBefore)
+		} else {
+			trust, err = authflow.ProjectReleaseTrust(broker, cfg.EffectiveClientID())
+		}
+		if err != nil {
+			return errors.New("no matching GitHub release trust is configured; development brokers require all four out-of-band public trust flags")
+		}
+		client, err = client.WithReleaseTrust(trust)
+		if err != nil {
+			return err
+		}
+	}
+	replace := false
+	if !fake {
+		replace, _ = cmd.Flags().GetBool("replace")
+		if replace {
+			outcome, err := consent.confirm(cmd.Context(), fmt.Sprintf("Replace GitHub profile %q after verifying the same account? [y/N]: ", cfg.ProfileName()))
+			if err != nil {
+				return err
+			}
+			if outcome != permissions.Approved {
+				return errors.New("profile replacement requires interactive confirmation")
+			}
+		}
+	}
 	store, err := credentials.OpenLocal()
 	if err != nil {
 		return err
@@ -128,7 +167,7 @@ func connectGitHub(cmd *cobra.Command, cfg config.GitHub, broker string, fake bo
 		_, err = fmt.Fprintln(cmd.OutOrStdout(), "Development handoff completed. No GitHub account was connected.")
 		return err
 	}
-	login, err := client.ConnectGitHub(cmd.Context(), store, cfg.CredentialProfile, cfg.EffectiveClientID(), launch)
+	login, err := client.ConnectGitHub(cmd.Context(), store, cfg.CredentialProfile, cfg.EffectiveClientID(), launch, replace)
 	if err != nil {
 		return err
 	}
