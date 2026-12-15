@@ -28,6 +28,13 @@ var ErrLimit = errors.New("agent execution limit reached")
 // Definitions supplies the tools advertised at the start of a run.
 type Definitions interface{ Definitions() []llm.ToolDefinition }
 
+// ContextualDefinitions can re-evaluate currently available tools before each
+// provider request. Implementations should fail closed if authorization cannot
+// be evaluated. The executor still checks policy independently at execution.
+type ContextualDefinitions interface {
+	DefinitionsFor(context.Context) ([]llm.ToolDefinition, error)
+}
+
 // Executor validates and invokes individual tool calls.
 type Executor interface {
 	Execute(context.Context, llm.ToolCall) (string, error)
@@ -89,11 +96,20 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message string, 
 	ctx, cancel := context.WithTimeout(ctx, RunTimeout)
 	defer cancel()
 	active := []llm.Message{{Role: llm.RoleUser, Content: message}}
-	definitions := a.definitions.Definitions()
 	remainingCalls := MaxToolCalls
 	for iteration := 1; iteration <= MaxProviderRequests; iteration++ {
 		if err := ctx.Err(); err != nil {
 			return llm.Response{}, err
+		}
+		var definitions []llm.ToolDefinition
+		if dynamic, ok := a.definitions.(ContextualDefinitions); ok {
+			var err error
+			definitions, err = dynamic.DefinitionsFor(ctx)
+			if err != nil {
+				return llm.Response{}, err
+			}
+		} else {
+			definitions = a.definitions.Definitions()
 		}
 		var messages []llm.Message
 		if a.selector != nil {

@@ -5,7 +5,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 var slashCommands = []string{"/help", "/model", "/tools", "/status", "/config", "/workspace", "/clear", "/exit"}
@@ -16,7 +17,7 @@ func isSlashCommand(value string) bool {
 
 func (m *model) suggestions() []string {
 	query := strings.ToLower(string(m.input))
-	if m.browsing || m.hideSuggestions || !strings.HasPrefix(query, "/") || strings.ContainsAny(query, " \n") {
+	if m.pending != nil || m.browsing || m.hideSuggestions || !strings.HasPrefix(query, "/") || strings.ContainsAny(query, " \n") {
 		return nil
 	}
 	var matches []string
@@ -28,8 +29,24 @@ func (m *model) suggestions() []string {
 	return matches
 }
 
+func (m *model) suggestedCommand() string {
+	matches := m.suggestions()
+	if len(matches) == 1 {
+		return matches[0]
+	}
+	if m.commandSelected && m.commandIndex < len(matches) {
+		return matches[m.commandIndex]
+	}
+	return ""
+}
+
+func (m *model) resetSelection() {
+	m.commandSelected, m.commandIndex = false, 0
+}
+
 func (m *model) insert(text string) {
 	m.hideSuggestions = false
+	m.resetSelection()
 	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
 	for _, r := range text {
 		if len(m.input) >= maxInput {
@@ -72,7 +89,14 @@ func (m *model) moveInputLine(delta int) {
 }
 
 func (m *model) editorRows() []string {
-	width := max(2, m.width-2)
+	width := max(2, m.contentWidth()-2)
+	if len(m.input) == 0 {
+		prompt := "Ask Boba anything…"
+		if m.browsing {
+			prompt = "Tab to return to input"
+		}
+		return []string{blue.Render("› ") + ansi.Truncate(prompt, width, "…")}
+	}
 	var lines []string
 	var row strings.Builder
 	column, caretRow := 0, 0
@@ -106,7 +130,7 @@ func (m *model) editorRows() []string {
 			column = 0
 		}
 	}
-	limit := min(4, max(1, m.height-4))
+	limit := m.editorHeightLimit()
 	start := max(0, caretRow-limit+1)
 	lines = lines[start:min(len(lines), start+limit)]
 	for i := range lines {

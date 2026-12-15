@@ -114,6 +114,62 @@ func TestExecutorAuthorization(t *testing.T) {
 	}
 }
 
+func TestPermissionAwareAvailability(t *testing.T) {
+	registry := NewRegistry()
+	for _, name := range []string{"allowed", "approval", "denied"} {
+		if err := registry.Register(&fakeTool{name: name, raw: json.RawMessage(schema)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy, err := permissions.NewPolicy(permissions.Config{Tools: map[string]permissions.Decision{
+		"allowed": permissions.Allow, "approval": permissions.RequireApproval,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := registry.Availability(context.Background(), policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 3 {
+		t.Fatalf("statuses = %d, want all registered tools", len(statuses))
+	}
+	want := map[string]struct {
+		available bool
+		reason    string
+	}{
+		"allowed":  {true, "permitted by active policy"},
+		"approval": {true, "requires interactive approval"},
+		"denied":   {false, "denied by active permission policy"},
+	}
+	for _, status := range statuses {
+		expected, ok := want[status.Definition.Name]
+		if !ok || status.Available != expected.available || status.Reason != expected.reason {
+			t.Errorf("status for %q = %+v", status.Definition.Name, status)
+		}
+	}
+	definitions, err := registry.AvailableDefinitions(context.Background(), policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(definitions) != 2 || definitions[0].Name != "allowed" || definitions[1].Name != "approval" {
+		t.Fatalf("available definitions = %+v", definitions)
+	}
+}
+
+func TestAvailabilityFailsClosedOnPolicyError(t *testing.T) {
+	registry := NewRegistry()
+	if err := registry.Register(&fakeTool{name: "fake", raw: json.RawMessage(schema)}); err != nil {
+		t.Fatal(err)
+	}
+	policy := evaluatorFunc(func(context.Context, permissions.Request) (permissions.Decision, error) {
+		return permissions.Allow, errors.New("secret policy detail")
+	})
+	if definitions, err := registry.AvailableDefinitions(context.Background(), policy); !errors.Is(err, ErrInfrastructure) || len(definitions) != 0 {
+		t.Fatalf("definitions=%+v error=%v; expected fail-closed empty result", definitions, err)
+	}
+}
+
 func TestApprovedSnapshotExecutesOnceAndCannotBeSubstituted(t *testing.T) {
 	registry := NewRegistry()
 	executions, prompts := 0, 0

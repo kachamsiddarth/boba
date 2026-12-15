@@ -101,6 +101,68 @@ func TestHTTPFailures(t *testing.T) {
 	}
 }
 
+func TestSanitizedProviderDiagnostics(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		status    int
+		body      string
+		category  error
+		wantText  string
+		avoidText []string
+	}{
+		{"invalid generated tool call", 400, `{"error":{"message":"prompt-secret Authorization: Bearer credential-sentinel","code":"tool_use_failed"}}`, llm.ErrInvalidRequest, "valid response or tool call", []string{"prompt-secret", testKey, "Authorization"}},
+		{"invalid request fallback", 400, `{"error":{"message":"private request contents","type":"invalid_request_error","code":null}}`, llm.ErrInvalidRequest, "request format", []string{"private request contents"}},
+		{"auth code on bad request", 400, `{"error":{"message":"credential-sentinel","code":"invalid_api_key"}}`, llm.ErrAuthentication, "API key", []string{testKey}},
+		{"quota code on bad request", 400, `{"error":{"message":"private quota","code":"insufficient_quota"}}`, llm.ErrRateLimited, "quota", []string{"private quota"}},
+		{"authentication", 401, `{"error":{"message":"credential-sentinel invalid key"}}`, llm.ErrAuthentication, "API key", []string{testKey, "invalid key"}},
+		{"forbidden account", 403, `{"error":{"message":"private account data"}}`, llm.ErrAuthentication, "account or model permissions", []string{"private account data"}},
+		{"rate limited", 429, `{"error":{"message":"private quota data"}}`, llm.ErrRateLimited, "usage limits", []string{"private quota data"}},
+		{"server error", 502, `{"error":{"message":"credential-sentinel"}}`, llm.ErrUnavailable, "server error", []string{testKey}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = io.WriteString(w, tt.body)
+			}))
+			defer server.Close()
+			client, err := NewClient(testConfig(server.URL), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.Complete(context.Background(), testRequest())
+			var providerErr *llm.ProviderError
+			if !errors.Is(err, tt.category) || !errors.As(err, &providerErr) || providerErr.StatusCode != tt.status {
+				t.Fatalf("error = %#v", err)
+			}
+			if !strings.Contains(err.Error(), tt.wantText) {
+				t.Fatalf("error %q does not include safe guidance %q", err, tt.wantText)
+			}
+			for _, forbidden := range tt.avoidText {
+				if strings.Contains(err.Error(), forbidden) {
+					t.Fatalf("error exposed provider body field %q", forbidden)
+				}
+			}
+		})
+	}
+}
+
+func TestOversizedErrorBodyIsBoundedAndIgnored(t *testing.T) {
+	const sentinel = "private-provider-body-marker"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"code":"tool_use_failed","message":"`+strings.Repeat("x", maxErrorBodyBytes)+sentinel+`"}}`)
+	}))
+	defer server.Close()
+	client, err := NewClient(testConfig(server.URL), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Complete(context.Background(), testRequest())
+	if !errors.Is(err, llm.ErrInvalidRequest) || strings.Contains(err.Error(), sentinel) || strings.Contains(err.Error(), "xxxxx") {
+		t.Fatalf("oversized provider error was not safely handled: %v", err)
+	}
+}
+
 func TestMalformedResponses(t *testing.T) {
 	for name, body := range map[string]string{
 		"invalid JSON":    "not JSON " + testKey,
@@ -235,7 +297,7 @@ func TestTransportErrorsAreSanitized(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = client.Complete(context.Background(), testRequest())
-	if !errors.Is(err, llm.ErrUnavailable) || strings.Contains(err.Error(), testKey) {
+	if !errors.Is(err, llm.ErrUnavailable) || !strings.Contains(err.Error(), "network request failed") || strings.Contains(err.Error(), testKey) {
 		t.Fatalf("error = %v", err)
 	}
 }

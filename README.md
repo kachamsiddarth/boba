@@ -185,10 +185,13 @@ numbers without printing their contents. Help and version skip `.env`.
 See [local setup](boba-docs/SETUP.md) for the supported syntax.
 
 For an interactive conversation, run
-`boba --config configs/boba.example.yaml tui`. Press Enter to send a prompt,
-Ctrl+J to add a line, and Page Up or Page Down to scroll through responses.
-Use `/help` to see all shortcuts and commands. Conversation history stays in
-memory until you use `/clear` or exit.
+`boba --config configs/boba.example.yaml tui`. Press Enter to send a prompt
+and Shift+Enter to add a line. If your terminal cannot distinguish those
+keys, use Ctrl+J or Alt+Enter to add a line. Scroll with the mouse wheel,
+click or drag the scrollbar, or use Page Up and Page Down.
+Use Ctrl+End to jump to the latest message. Type `/` for command suggestions,
+then use the arrow keys and Enter to select one. Conversation history stays
+in memory until you use `/clear` or exit.
 
 The `run` command accepts exactly one nonempty message. Only the assistant's
 text goes to stdout. Logs and errors go to stderr; failures exit nonzero.

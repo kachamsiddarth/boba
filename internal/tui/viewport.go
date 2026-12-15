@@ -5,9 +5,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/charmbracelet/glamour"
-	"github.com/charmbracelet/glamour/styles"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/glamour/v2"
+	"charm.land/glamour/v2/styles"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -62,14 +62,21 @@ func (m *model) reflow() {
 		}
 		offset = old.top - old.starts[index]
 	}
-	width := max(12, m.width)
+	// Reserve a gutter so showing the scrollbar never reflows the transcript.
+	width := max(1, m.contentWidth()-2)
 	next := viewport{width: width}
 	style := styles.DarkStyleConfig
-	accent, mutedCode := "75", "117"
+	accent, body, surface, border := accentColor, textColor, surfaceColor, borderColor
+	style.Document.Color = &body
 	style.H1.Color, style.H1.BackgroundColor = &accent, nil
 	style.Heading.Color, style.H6.Color = &accent, &accent
-	style.LinkText.Color, style.Code.Color = &accent, &mutedCode
-	style.CodeBlock.Color = &mutedCode
+	style.H2.Prefix, style.H3.Prefix, style.H4.Prefix, style.H5.Prefix, style.H6.Prefix = "", "", "", "", ""
+	style.Link.Color, style.LinkText.Color, style.Image.Color = &accent, &accent, &accent
+	style.ImageText.Color = &body
+	style.HorizontalRule.Color, style.Table.Color = &border, &body
+	style.Code.Color, style.Code.BackgroundColor = &accent, &surface
+	style.CodeBlock.Color, style.CodeBlock.BackgroundColor = &body, &surface
+	style.CodeBlock.Chroma, style.CodeBlock.Theme = nil, ""
 	next.markdown, _ = glamour.NewTermRenderer(glamour.WithStyles(style),
 		glamour.WithWordWrap(max(32, width-2)), glamour.WithTableWrap(true))
 	for _, item := range m.entries {
@@ -91,16 +98,26 @@ func (v *viewport) append(item entry) {
 	if len(v.rows) > 0 {
 		v.rows = append(v.rows, "")
 	}
-	style := blue
+	style := textStyle
+	label := item.label
 	switch item.label {
 	case "Tool", "Warning":
 		style = yellow
+		if item.label == "Tool" {
+			label = "◌  Tool"
+		}
 	case "Error", "Tool error":
 		style = red
-	case "Boba", "Tool result":
+		if item.label == "Tool error" {
+			label = "×  Tool error"
+		}
+	case "Boba":
+		style = blue
+	case "Tool result":
 		style = green
+		label = "✓  Tool result"
 	}
-	v.rows = append(v.rows, style.Bold(true).Render(item.label))
+	v.rows = append(v.rows, style.Bold(true).Render(label))
 	body := item.text
 	if item.label == "Boba" && v.markdown != nil {
 		if rendered, err := v.markdown.Render(body); err == nil {

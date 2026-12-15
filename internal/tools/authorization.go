@@ -10,7 +10,7 @@ import (
 
 var (
 	// ErrPermissionDenied means policy did not permit execution.
-	ErrPermissionDenied = errors.New("permission denied by tool policy")
+	ErrPermissionDenied = errors.New("tool unavailable because the current permission policy denies it")
 	// ErrApprovalRejected means the user did not grant approval.
 	ErrApprovalRejected = errors.New("tool approval was not granted")
 	// ErrApprovalUnavailable means this run could not obtain safe approval.

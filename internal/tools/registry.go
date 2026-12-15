@@ -14,6 +14,16 @@ import (
 	"boba/internal/permissions"
 )
 
+// ToolAvailability describes a registered tool's current permission status.
+// The definition is safe to display locally or advertise to the provider only
+// when Available is true.
+type ToolAvailability struct {
+	Definition llm.ToolDefinition
+	Decision   permissions.Decision
+	Available  bool
+	Reason     string
+}
+
 // Tool is a trusted implementation. Execute must honor context cancellation.
 type Tool interface {
 	Name() string
@@ -152,4 +162,59 @@ func (r *Registry) Definitions() []llm.ToolDefinition {
 		result = append(result, definition)
 	}
 	return result
+}
+
+// Availability evaluates every registered tool through the same policy engine
+// used by the executor. Approval-required tools are available for discovery;
+// their execution still goes through the executor's approval gate.
+func (r *Registry) Availability(ctx context.Context, policy permissions.PolicyEngine) ([]ToolAvailability, error) {
+	if r == nil || policy == nil {
+		return nil, ErrInfrastructure
+	}
+	entries := r.snapshot()
+	result := make([]ToolAvailability, 0, len(entries))
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		decision, err := policy.Evaluate(ctx, permissions.Request{Tool: entry.definition.Name})
+		if err != nil {
+			return nil, ErrInfrastructure
+		}
+		status := ToolAvailability{Definition: cloneDefinition(entry.definition), Decision: decision}
+		switch decision {
+		case permissions.Allow:
+			status.Available, status.Reason = true, "permitted by active policy"
+		case permissions.RequireApproval:
+			status.Available, status.Reason = true, "requires interactive approval"
+		case permissions.Deny:
+			status.Reason = "denied by active permission policy"
+		default:
+			return nil, ErrInfrastructure
+		}
+		result = append(result, status)
+	}
+	return result, nil
+}
+
+// AvailableDefinitions returns only tools currently allowed or eligible for
+// interactive approval. Call it before each provider request; Execute always
+// evaluates the policy again to close the discovery-to-execution race.
+func (r *Registry) AvailableDefinitions(ctx context.Context, policy permissions.PolicyEngine) ([]llm.ToolDefinition, error) {
+	statuses, err := r.Availability(ctx, policy)
+	if err != nil {
+		return nil, err
+	}
+	var definitions []llm.ToolDefinition
+	for _, status := range statuses {
+		if status.Available {
+			definitions = append(definitions, status.Definition)
+		}
+	}
+	return definitions, nil
+}
+
+func cloneDefinition(definition llm.ToolDefinition) llm.ToolDefinition {
+	definition.InputSchema = slices.Clone(definition.InputSchema)
+	return definition
 }

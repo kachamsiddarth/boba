@@ -60,8 +60,8 @@ func TestGitHubRunAuthorizationSessionAndContext(t *testing.T) {
 		args, want string
 		calls      int32
 	}{
-		{"implicit compatibility denies", nil, allowedArgs, "permission denied", 0},
-		{"explicit deny", &permissions.Config{Tools: map[string]permissions.Decision{name: permissions.Deny}}, allowedArgs, "permission denied", 0},
+		{"implicit compatibility denies", nil, allowedArgs, "current permission policy denies", 0},
+		{"explicit deny", &permissions.Config{Tools: map[string]permissions.Decision{name: permissions.Deny}}, allowedArgs, "current permission policy denies", 0},
 		{"GitHub denies repository access", &permissions.Config{Tools: map[string]permissions.Decision{name: permissions.Allow}}, `{"repository":"acme/secret","state":"open"}`, "tool execution failed", 1},
 		{"unauthorized", &permissions.Config{Tools: map[string]permissions.Decision{name: permissions.Allow}}, `{"repository":"acme/unauthorized","state":"open"}`, "tool execution failed", 1},
 		{"forbidden", &permissions.Config{Tools: map[string]permissions.Decision{name: permissions.Allow}}, `{"repository":"acme/forbidden","state":"open"}`, "tool execution failed", 1},
@@ -71,7 +71,7 @@ func TestGitHubRunAuthorizationSessionAndContext(t *testing.T) {
 		{"approval", &permissions.Config{Tools: map[string]permissions.Decision{name: permissions.RequireApproval}}, allowedArgs, "github.com/acme/boba/issues/42", 1},
 		{"project default approval", nil, allowedArgs, "github.com/acme/boba/issues/42", 1},
 		{"project default rejected", nil, allowedArgs, "tool approval was not granted", 0},
-		{"project explicit empty policy", &permissions.Config{}, allowedArgs, "permission denied", 0},
+		{"project explicit empty policy", &permissions.Config{}, allowedArgs, "current permission policy denies", 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -161,10 +161,21 @@ func TestGitHubRunAuthorizationSessionAndContext(t *testing.T) {
 			providerCalls, approvalCalls := 0, 0
 			service, err := a.newWorkspaceRunService(fakeProvider(func(_ context.Context, req llm.Request) (llm.Response, error) {
 				providerCalls++
-				if req.Messages[0].Content != "list issues" || len(req.Tools) != 4 {
+				if req.Messages[0].Content != "list issues" {
 					t.Fatal("context selector or integration registration did not apply")
 				}
-				wantTools := map[string]bool{"calculator": false, "github_list_repositories": false, name: false, "github_list_pull_requests": false}
+				wantTools := map[string]bool{}
+				switch test.name {
+				case "implicit compatibility denies":
+					wantTools["calculator"] = false
+				case "project default approval", "project default rejected":
+					wantTools = map[string]bool{"calculator": false, "github_list_repositories": false, name: false, "github_list_pull_requests": false}
+				case "GitHub denies repository access", "unauthorized", "forbidden", "malformed repository", "schema", "allow", "approval":
+					wantTools[name] = false
+				}
+				if len(req.Tools) != len(wantTools) {
+					t.Fatalf("provider received %d definitions, want %d available tools: %+v", len(req.Tools), len(wantTools), req.Tools)
+				}
 				for _, def := range req.Tools {
 					if got, ok := wantTools[def.Name]; !ok || got {
 						t.Fatalf("unexpected tool definition: %s", def.Name)

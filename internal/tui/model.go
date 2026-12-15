@@ -14,14 +14,16 @@ import (
 	"boba/internal/app"
 	"boba/internal/llm"
 	"boba/internal/permissions"
+	"boba/internal/tools"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 const (
 	maxInput          = 4096
 	maxTurns          = 100
 	maxDisplayEntries = 4096
+	maxDisplayRunes   = 64 << 10
 )
 
 type Settings struct {
@@ -31,7 +33,7 @@ type Settings struct {
 
 type Runtime interface {
 	Continue(context.Context, []llm.Message, string) (llm.Response, []llm.Message, error)
-	ToolDefinitions() []llm.ToolDefinition
+	ToolAvailability() ([]tools.ToolAvailability, error)
 }
 
 // Approval prompts for the trusted preview produced by the tool executor.
@@ -97,7 +99,11 @@ type model struct {
 	conversation    viewport
 	browsing        bool
 	hideSuggestions bool
+	commandSelected bool
+	commandIndex    int
 	submitted       string
+	scrollDragging  bool
+	scrollGrab      int
 }
 
 func newModel(ctx context.Context, runtime Runtime, settings Settings, approval *Approval, startupErr error) *model {
@@ -112,7 +118,7 @@ func newModel(ctx context.Context, runtime Runtime, settings Settings, approval 
 func Run(ctx context.Context, in io.Reader, out io.Writer, runtime Runtime, settings Settings, approval *Approval, startupErr error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	m := newModel(ctx, runtime, settings, approval, startupErr)
-	program := tea.NewProgram(m, tea.WithContext(ctx), tea.WithInput(in), tea.WithOutput(out), tea.WithAltScreen())
+	program := tea.NewProgram(m, tea.WithContext(ctx), tea.WithInput(in), tea.WithOutput(out))
 	_, err := program.Run()
 	interrupted := ctx.Err() != nil
 	cancel()
@@ -138,8 +144,8 @@ func (m *model) Init() tea.Cmd { return m.waitEvent() }
 
 func (m *model) add(label, value string) {
 	value = cleanText(value)
-	if runes := []rune(value); len(runes) > 8192 {
-		value = string(runes[:8192]) + "… [display shortened]"
+	if runes := []rune(value); len(runes) > maxDisplayRunes {
+		value = string(runes[:maxDisplayRunes]) + "\n… [display shortened]"
 	}
 	item := entry{label, value}
 	m.entries = append(m.entries, item)
@@ -193,13 +199,31 @@ func (m *model) start(message string) {
 func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 	switch event := event.(type) {
 	case tea.WindowSizeMsg:
+		m.scrollDragging = false
+		follow := m.conversation.atBottom()
+		widthChanged := event.Width != m.width
 		m.width, m.height = event.Width, event.Height
-		m.reflow()
-	case tea.KeyMsg:
+		if widthChanged {
+			m.reflow()
+		} else {
+			m.conversation.adjust(m.conversationHeight(), follow)
+		}
+	case tea.MouseMsg:
+		m.mouse(event)
+	case tea.KeyPressMsg:
 		return m, m.key(event)
+	case tea.PasteMsg:
+		if m.pending == nil {
+			follow := m.conversation.atBottom()
+			m.browsing = false
+			m.insert(event.Content)
+			m.conversation.adjust(m.conversationHeight(), follow)
+		}
 	case approvalPrompt:
 		if event.ctx.Err() == nil {
 			m.pending = &event
+			m.scrollDragging = false
+			m.activity = "Approval required"
 		}
 		return m, m.waitEvent()
 	case toolStarted:
@@ -235,14 +259,15 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *model) key(key tea.KeyMsg) (cmd tea.Cmd) {
+func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
+	stroke := key.Keystroke()
 	wasAtBottom := m.conversation.atBottom()
 	priorHeight := m.conversation.height
 	defer func() {
 		height := m.conversationHeight()
 		m.conversation.adjust(height, wasAtBottom && height != priorHeight)
 	}()
-	if key.Type == tea.KeyCtrlC {
+	if stroke == "ctrl+c" {
 		if m.cancelTurn == nil {
 			return tea.Quit
 		}
@@ -256,65 +281,92 @@ func (m *model) key(key tea.KeyMsg) (cmd tea.Cmd) {
 			m.pending = nil
 			return nil
 		}
-		if !key.Paste && (key.Type == tea.KeyEsc || key.String() == "n" || key.String() == "y") {
+		answer := strings.ToLower(key.Text)
+		if answer == "" && (stroke == "y" || stroke == "n") {
+			answer = stroke
+		}
+		if stroke == "esc" || (key.Mod&^tea.ModShift == 0 && (answer == "n" || answer == "y")) {
 			decision := permissions.Rejected
-			if key.String() == "y" && m.approvalFits() {
+			if answer == "y" && m.approvalFits() {
 				decision = permissions.Approved
 			}
 			prompt.reply <- decision
 			m.pending = nil
+			m.activity = "Waiting for tool result"
 		}
 		return nil
 	}
-	switch key.Type {
-	case tea.KeyPgUp:
+	switch stroke {
+	case "pgup":
+		m.browsing = true
 		m.conversation.move(-m.conversation.height)
-	case tea.KeyPgDown:
+	case "pgdown":
 		m.conversation.move(m.conversation.height)
-	case tea.KeyCtrlL:
+		m.browsing = !m.conversation.atBottom()
+	case "ctrl+home":
+		m.browsing = true
+		m.conversation.top = 0
+	case "ctrl+end":
+		m.browsing = false
+		m.conversation.bottom()
+	case "ctrl+l":
 		return tea.ClearScreen
-	case tea.KeyTab:
-		if suggestions := m.suggestions(); len(suggestions) == 1 && suggestions[0] != string(m.input) {
-			m.input = []rune(suggestions[0])
+	case "tab":
+		if command := m.suggestedCommand(); command != "" && command != string(m.input) {
+			m.input = []rune(command)
 			m.cursor = len(m.input)
+			m.resetSelection()
 		} else {
 			m.browsing = !m.browsing
 		}
-	case tea.KeyEscape:
+	case "esc":
 		m.hideSuggestions = true
 		m.browsing = false
-	case tea.KeyUp, tea.KeyDown:
+		m.resetSelection()
+	case "up", "down":
 		delta := -1
-		if key.Type == tea.KeyDown {
+		if stroke == "down" {
 			delta = 1
 		}
-		if m.browsing {
+		if suggestions := m.suggestions(); len(suggestions) > 0 {
+			if !m.commandSelected {
+				m.commandSelected = true
+				m.commandIndex = 0
+				if delta < 0 {
+					m.commandIndex = len(suggestions) - 1
+				}
+			} else {
+				m.commandIndex = (m.commandIndex + delta + len(suggestions)) % len(suggestions)
+			}
+		} else if m.browsing {
 			m.conversation.move(delta)
 		} else {
 			m.moveInputLine(delta)
 		}
-	case tea.KeyCtrlJ:
-		if !m.browsing {
-			m.insert("\n")
-			m.conversation.adjust(m.conversationHeight(), wasAtBottom)
-		}
-	case tea.KeyEnter:
+	case "shift+enter", "ctrl+j", "alt+enter":
+		m.browsing = false
+		m.insert("\n")
+		m.conversation.adjust(m.conversationHeight(), wasAtBottom)
+	case "enter":
 		if m.browsing {
 			m.browsing = false
 			break
 		}
-		if key.Alt {
-			m.insert("\n")
-			m.conversation.adjust(m.conversationHeight(), wasAtBottom)
-			break
-		}
 		message := strings.TrimSpace(string(m.input))
+		if len(m.suggestionRows()) != 0 {
+			if command := m.suggestedCommand(); command != "" {
+				message = command
+			} else if !isSlashCommand(message) {
+				message = m.suggestions()[0]
+			}
+		}
 		if message == "" {
 			return nil
 		}
 		if strings.HasPrefix(message, "/") && !strings.Contains(message, "\n") {
 			if isSlashCommand(message) {
 				m.input, m.cursor = nil, 0
+				m.resetSelection()
 			} else {
 				m.hideSuggestions = true
 			}
@@ -330,22 +382,26 @@ func (m *model) key(key tea.KeyMsg) (cmd tea.Cmd) {
 		default:
 			m.start(message)
 		}
-	case tea.KeyBackspace:
+	case "backspace":
 		if m.cursor > 0 {
 			m.input = append(m.input[:m.cursor-1], m.input[m.cursor:]...)
 			m.cursor--
+			m.hideSuggestions = false
+			m.resetSelection()
 		}
-	case tea.KeyDelete:
+	case "delete":
 		if m.cursor < len(m.input) {
 			m.input = append(m.input[:m.cursor], m.input[m.cursor+1:]...)
+			m.hideSuggestions = false
+			m.resetSelection()
 		}
-	case tea.KeyLeft:
+	case "left":
 		m.cursor = max(0, m.cursor-1)
-	case tea.KeyRight:
+	case "right":
 		m.cursor = min(len(m.input), m.cursor+1)
-	case tea.KeyHome, tea.KeyEnd:
-		if m.browsing || key.Alt {
-			if key.Type == tea.KeyHome {
+	case "home", "end", "alt+home", "alt+end":
+		if m.browsing || key.Mod&tea.ModAlt != 0 {
+			if key.Code == tea.KeyHome {
 				m.conversation.top = 0
 			} else {
 				m.conversation.bottom()
@@ -353,26 +409,23 @@ func (m *model) key(key tea.KeyMsg) (cmd tea.Cmd) {
 		} else {
 			start, end := m.inputLineBounds()
 			m.cursor = start
-			if key.Type == tea.KeyEnd {
+			if key.Code == tea.KeyEnd {
 				m.cursor = end
 			}
 		}
-	case tea.KeyCtrlA:
+	case "ctrl+a":
 		m.cursor, _ = m.inputLineBounds()
-	case tea.KeyCtrlE:
+	case "ctrl+e":
 		_, m.cursor = m.inputLineBounds()
-	case tea.KeyCtrlU:
+	case "ctrl+u":
 		m.input, m.cursor = nil, 0
-	case tea.KeyRunes, tea.KeySpace:
-		text := key.Runes
-		if key.Type == tea.KeySpace && len(text) == 0 {
-			text = []rune{' '}
-		}
-		if key.Alt {
-			break
+		m.resetSelection()
+	default:
+		if key.Text == "" {
+			return nil
 		}
 		m.browsing = false
-		m.insert(string(text))
+		m.insert(key.Text)
 		m.conversation.adjust(m.conversationHeight(), wasAtBottom)
 	}
 	return nil
@@ -399,21 +452,30 @@ func (m *model) status() string {
 func (m *model) slash(command string) tea.Cmd {
 	switch strings.ToLower(command) {
 	case "/help":
-		m.add("Help", strings.Join(slashCommands, "  ")+"\nEnter sends · Ctrl+J or Alt+Enter adds a line\nPgUp/PgDn scroll · Tab switches focus · in history, ↑/↓ and Home/End navigate\nEsc closes suggestions or returns to input · Ctrl+L redraws · Ctrl+C cancels or exits")
+		m.add("Help", strings.Join(slashCommands, "  ")+"\nEnter sends · Shift+Enter adds a line (Ctrl+J or Alt+Enter also work)\nMouse wheel or PgUp/PgDn scroll · click or drag the scrollbar · Ctrl+Home/End jump\nType / and use ↑/↓ to select a command · Enter runs it · Esc dismisses\nTab switches focus · Ctrl+L redraws · Ctrl+C cancels or exits")
 	case "/model":
 		m.add("Model", available(m.settings.Model))
 	case "/tools":
 		if m.runtime == nil {
 			m.add("Tools", "Runtime unavailable. See /status.")
 		} else {
-			var names []string
-			for _, definition := range m.runtime.ToolDefinitions() {
-				names = append(names, definition.Name)
+			statuses, err := m.runtime.ToolAvailability()
+			if err != nil {
+				m.add("Tools", "Could not evaluate tool permissions. Check the active permission policy.")
+				break
 			}
-			if len(names) == 0 {
-				names = append(names, "No registered tools.")
+			var lines []string
+			for _, status := range statuses {
+				availability := "unavailable"
+				if status.Available {
+					availability = "available"
+				}
+				lines = append(lines, status.Definition.Name+" — "+availability+" ("+status.Reason+")")
 			}
-			m.add("Tools", strings.Join(names, "\n"))
+			if len(lines) == 0 {
+				lines = append(lines, "No registered tools.")
+			}
+			m.add("Tools", strings.Join(lines, "\n"))
 		}
 	case "/status":
 		status := m.status() + "\nProvider: " + available(m.settings.Provider)

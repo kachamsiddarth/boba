@@ -1,6 +1,9 @@
 package llm
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 var (
 	ErrAuthentication = errors.New("provider authentication failed; check the configured API key and account permissions")
@@ -14,10 +17,24 @@ var (
 
 // ProviderError exposes safe diagnostics, never a provider body or transport error.
 type ProviderError struct {
-	Category   error
-	StatusCode int
-	Message    string
+	Category       error
+	StatusCode     int
+	Message        string
+	RetryAfter     time.Duration
+	RateLimitScope RateLimitScope
 }
+
+// RateLimitScope identifies a provider quota only when the response provides
+// enough safe metadata to classify it.
+type RateLimitScope string
+
+const (
+	RateLimitUnknown           RateLimitScope = "unknown"
+	RateLimitRequestsPerMinute RateLimitScope = "requests_per_minute"
+	RateLimitTokensPerMinute   RateLimitScope = "tokens_per_minute"
+	RateLimitRequestsPerDay    RateLimitScope = "requests_per_day"
+	RateLimitTokensPerDay      RateLimitScope = "tokens_per_day"
+)
 
 func (e *ProviderError) Error() string {
 	if e.Message == "" {

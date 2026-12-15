@@ -16,8 +16,8 @@ import (
 	"boba/internal/config"
 	"boba/internal/permissions"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -66,6 +66,8 @@ func TestConversationUsesApplicationRuntime(t *testing.T) {
 			cfg := config.Default()
 			cfg.LLM = &config.LLM{Provider: "openai-compatible", BaseURL: server.URL, Model: "test-model", APIKeyEnv: "BOBA_TEST_KEY", Timeout: "5s"}
 			cfg.Integrations.GitHub.Enabled = false
+			cfg.Workspace.Root = t.TempDir()
+			cfg.Workspace.Filesystem.Enabled = true
 			cfg.Permissions = &permissions.Config{Tools: map[string]permissions.Decision{"calculator": permissions.RequireApproval}}
 			application, err := app.New(cfg, io.Discard)
 			if err != nil {
@@ -81,19 +83,20 @@ func TestConversationUsesApplicationRuntime(t *testing.T) {
 			m := newModel(ctx, service, Settings{Model: "test-model"}, approval, nil)
 			defer func() { cancel(); m.worker.Wait() }()
 			m.slash("/tools")
-			if !strings.Contains(m.View(), "calculator") {
-				t.Fatal("registered tool absent from /tools")
+			if !strings.Contains(m.View().Content, "calculator — available (requires interactive approval)") ||
+				!strings.Contains(m.View().Content, "list_directory — unavailable (denied by active permission policy)") {
+				t.Fatal("available and denied tool statuses absent from /tools")
 			}
 			submit(m, "Calculate 25 + 75")
 			m.Update(nextEvent(t, m))
-			if !strings.Contains(m.View(), "Tool requested: calculator") {
+			if !strings.Contains(m.View().Content, "Tool requested: calculator") {
 				t.Fatal("missing progress")
 			}
 			m.Update(nextEvent(t, m))
-			if !strings.Contains(m.View(), `Expression: "25+75"`) {
+			if !strings.Contains(m.View().Content, `Expression: "25+75"`) {
 				t.Fatal("missing trusted preview")
 			}
-			m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y"), Paste: true})
+			m.Update(tea.PasteMsg{Content: "y"})
 			if m.pending == nil {
 				t.Fatal("pasted text approved a tool")
 			}
@@ -101,18 +104,18 @@ func TestConversationUsesApplicationRuntime(t *testing.T) {
 			if approve {
 				answer = "y"
 			}
-			m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(answer)})
+			m.key(tea.KeyPressMsg{Text: answer})
 			m.Update(nextEvent(t, m))
 			resultLabel := "Tool result"
 			if !approve {
 				resultLabel = "Tool error"
 			}
-			if !strings.Contains(ansi.Strip(m.View()), "First answer") || !strings.Contains(m.View(), resultLabel) {
-				t.Fatalf("missing tool result or assistant response in %q", m.View())
+			if !strings.Contains(ansi.Strip(m.View().Content), "First answer") || !strings.Contains(m.View().Content, resultLabel) {
+				t.Fatalf("missing tool result or assistant response in %q", m.View().Content)
 			}
 			submit(m, "Follow up")
 			m.Update(nextEvent(t, m))
-			if !strings.Contains(ansi.Strip(m.View()), "Second answer") || requests.Load() != 3 {
+			if !strings.Contains(ansi.Strip(m.View().Content), "Second answer") || requests.Load() != 3 {
 				t.Fatal("follow-up failed")
 			}
 			m.slash("/clear")
@@ -133,8 +136,8 @@ func nextEvent(t *testing.T, m *model) tea.Msg {
 }
 
 func submit(m *model, value string) {
-	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(value)})
-	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	m.key(tea.KeyPressMsg{Text: value})
+	m.key(tea.KeyPressMsg{Code: tea.KeyEnter})
 }
 
 func TestSlashCommandsAndResize(t *testing.T) {
@@ -151,7 +154,7 @@ func TestSlashCommandsAndResize(t *testing.T) {
 	}
 	m.Update(tea.WindowSizeMsg{Width: 25, Height: 6})
 	m.add("Boba", strings.Repeat("界", 50)+"\x1b[2J")
-	rendered := m.View()
+	rendered := m.View().Content
 	if lipgloss.Width(rendered) > 25 || lipgloss.Height(rendered) > 6 || strings.Contains(rendered, "\x1b[2J") {
 		t.Fatal("invalid terminal rendering")
 	}
@@ -172,7 +175,7 @@ func TestApprovalFailsClosedWhenPreviewDoesNotFit(t *testing.T) {
 		result <- got
 	}()
 	m.Update(nextEvent(t, m))
-	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	m.key(tea.KeyPressMsg{Text: "y"})
 	if got := <-result; got != permissions.Rejected {
 		t.Fatal("undersized preview allowed approval")
 	}
@@ -190,8 +193,8 @@ func TestCancelPendingApproval(t *testing.T) {
 		result <- got
 	}()
 	m.Update(nextEvent(t, m))
-	m.key(tea.KeyMsg{Type: tea.KeyCtrlC})
-	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	m.key(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	m.key(tea.KeyPressMsg{Text: "y"})
 	if got := <-result; got != permissions.Unavailable {
 		t.Fatal("canceled approval remained usable")
 	}
