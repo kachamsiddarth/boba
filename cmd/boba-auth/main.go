@@ -41,6 +41,8 @@ func run() error {
 	manifestRootNotBefore := flag.Int64("dev-manifest-root-not-before", 0, "development only: manifest root Unix not-before time")
 	manifestFile := flag.String("dev-sender-manifest", "", "development only: absolute path to a root-signed canonical sender manifest")
 	manifestSignatureFile := flag.String("dev-sender-manifest-signature", "", "development only: absolute path to the base64url Ed25519 signature")
+	senderKeyFile := flag.String("dev-refresh-sender-key-file", "", "development only: absolute private X25519 key file outside the workspace")
+	senderKeyID := flag.String("dev-refresh-sender-key-id", "", "development only: authorized X25519 sender key ID")
 	flag.Parse()
 	if err := validateMode(*mode); err != nil {
 		return err
@@ -71,7 +73,8 @@ func run() error {
 	config := localRefreshConfig{database: *refreshDB, authority: *refreshAuthority, create: *createRefresh,
 		origin: *origin, clientID: os.Getenv("BOBA_GITHUB_CLIENT_ID"), rootPublic: *manifestRoot,
 		rootEpoch: *manifestRootEpoch, rootNotBefore: *manifestRootNotBefore,
-		manifestFile: *manifestFile, manifestSignatureFile: *manifestSignatureFile}
+		manifestFile: *manifestFile, manifestSignatureFile: *manifestSignatureFile,
+		senderKeyFile: *senderKeyFile, senderKeyID: *senderKeyID}
 	store, err := configureLocalRefresh(ctx, broker, config, *fake, os.Getenv)
 	if err != nil {
 		return err
@@ -81,6 +84,9 @@ func run() error {
 	}
 	server := &http.Server{Addr: *listen, Handler: broker, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 6 * time.Second,
 		WriteTimeout: 6 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 8192, ErrorLog: log.New(io.Discard, "", 0)}
+	if config.senderKeyFile != "" {
+		server.WriteTimeout = 12 * time.Second
+	}
 	err = serveBroker(ctx, server, certificate, func(addr net.Addr) {
 		if *fake {
 			fmt.Fprintf(os.Stderr, "Development broker with fake issuer listening on https://%s\n", addr)
@@ -88,7 +94,11 @@ func run() error {
 			fmt.Fprintf(os.Stderr, "Development GitHub authorization broker listening on https://%s\n", addr)
 		}
 		if store != nil {
-			fmt.Fprintln(os.Stderr, "Development-only SQLite enrollment and manifest store enabled. Refresh dispatch is unavailable.")
+			if config.senderKeyFile != "" {
+				fmt.Fprintln(os.Stderr, "Development-only SQLite store and live GitHub refresh dispatch enabled.")
+			} else {
+				fmt.Fprintln(os.Stderr, "Development-only SQLite enrollment and manifest store enabled. Refresh dispatch is unavailable.")
+			}
 		}
 		if *cloudflareDev {
 			fmt.Fprintln(os.Stderr, "Cloudflare proxy mode enabled for development; origin TLS and exact Host are required.")

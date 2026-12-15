@@ -24,10 +24,9 @@ const (
 
 var ErrInvalidRefreshToken = errors.New("GitHub refresh token was rejected; reconnect GitHub")
 
-// RefreshIssuer is deliberately an injected boundary. This milestone has no
-// production GitHub HTTP implementation; tests provide a deterministic fake.
-// Implementations must make one synchronous request, honor ctx, and bound the
-// response before returning it.
+// RefreshIssuer makes at most one synchronous rotation request, honors ctx,
+// and bounds its normalized response. Read-only account verification may
+// follow a successful rotation.
 type RefreshIssuer interface {
 	Refresh(context.Context, string) ([]byte, error)
 }
@@ -221,7 +220,11 @@ func fingerprintRefreshToken(key [32]byte, clientID, token string) refreshstore.
 }
 
 func (b *Broker) EnableRefreshWorkerForTesting(issuer RefreshIssuer, sender RefreshSender) error {
-	if b.refresh == nil {
+	return b.attachRefreshWorker(issuer, sender)
+}
+
+func (b *Broker) attachRefreshWorker(issuer RefreshIssuer, sender RefreshSender) error {
+	if b.refresh == nil || b.refresh.worker != nil {
 		return authproto.ErrRequest
 	}
 	worker, err := NewRefreshWorker(b.refresh.store, issuer, sender, b.refresh.origin, b.refresh.fingerprintKey)

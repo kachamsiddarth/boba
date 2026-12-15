@@ -81,7 +81,7 @@ type workerFixture struct {
 	authority    string
 }
 
-func newWorkerFixture(t *testing.T, issuer RefreshIssuer, failCommit bool) *workerFixture {
+func newWorkerFixture(t *testing.T, issuer RefreshIssuer, failCommit bool, liveTransport ...http.RoundTripper) *workerFixture {
 	t.Helper()
 	ctx := context.Background()
 	db, authority := filepath.Join(t.TempDir(), "refresh.db"), filepath.Join(t.TempDir(), "authority.db")
@@ -191,18 +191,55 @@ func newWorkerFixture(t *testing.T, issuer RefreshIssuer, failCommit bool) *work
 	if err != nil {
 		t.Fatalf("digest fixture lease: %v", err)
 	}
-	broker, err := NewGitHub(origin, id.ClientID, "test-only-never-used-client-secret", false, nil)
+	var transport http.RoundTripper
+	if len(liveTransport) != 0 {
+		transport = liveTransport[0]
+	}
+	broker, err := NewGitHub(origin, id.ClientID, "test-only-never-used-client-secret", false, transport)
 	if err != nil {
 		t.Fatalf("construct GitHub broker fixture: %v", err)
 	}
-	if err := broker.EnableRefreshHTTP(store, protocolPriv, fingerprintKey); err != nil {
-		t.Fatalf("enable fixture broker refresh routes: %v", err)
-	}
-	if failCommit {
-		broker.refresh.store = commitFailureStore{Store: store}
-	}
-	if err := broker.EnableRefreshWorkerForTesting(issuer, sender); err != nil {
-		t.Fatalf("enable fixture worker: %v", err)
+	if len(liveTransport) != 0 {
+		root := authproto.ManifestTrust{Algorithm: "Ed25519", ClientID: id.ClientID, Origin: origin,
+			NotBefore: manifest.NotBefore, Protocol: authproto.ManifestTrustProtocol, RootEpoch: "1",
+			RootKeyID: rootID, RootPublicKey: base64.RawURLEncoding.EncodeToString(rootPub)}
+		if err := broker.EnableRefreshWithManifestHTTP(store, protocolPriv, fingerprintKey, ManifestBootstrap{
+			Trust: root, Snapshots: []refreshstore.ManifestSnapshot{snapshot}}); err != nil {
+			t.Fatal(err)
+		}
+		wrong, err := recovery.GeneratePrivateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := broker.EnableGitHubRefresh(ctx, senderID, wrong); err == nil {
+			t.Fatal("mismatched sender was accepted")
+		}
+		manifest.Keys[0].Revoked = true
+		revokedBody, err := manifest.Canonical()
+		if err != nil {
+			t.Fatal(err)
+		}
+		revoked := snapshot
+		revoked.Body, revoked.Signature = revokedBody, ed25519.Sign(rootPriv, revokedBody)
+		revoked.Digest = sha256.Sum256(revokedBody)
+		broker.manifest.store = refreshManifestOverride{manifestStore: store, current: revoked}
+		if err := broker.EnableGitHubRefresh(ctx, senderID, senderKey); err == nil {
+			t.Fatal("revoked sender was accepted")
+		}
+		broker.manifest.store = store
+		if err := broker.EnableGitHubRefresh(ctx, senderID, senderKey); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := broker.EnableRefreshHTTP(store, protocolPriv, fingerprintKey); err != nil {
+			t.Fatalf("enable fixture broker refresh routes: %v", err)
+		}
+		if failCommit {
+			broker.refresh.store = commitFailureStore{Store: store}
+		}
+		if err := broker.EnableRefreshWorkerForTesting(issuer, sender); err != nil {
+			t.Fatalf("enable fixture worker: %v", err)
+		}
 	}
 	f := &workerFixture{t: t, ctx: ctx, store: store, broker: broker, client: client, clientPublic: clientPublic,
 		protocolPriv: protocolPriv, protocolPub: protocolPub, fingerprint: fingerprintKey, connection: id,

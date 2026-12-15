@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -9,18 +10,22 @@ import (
 	"testing"
 	"time"
 
+	"boba/internal/authbroker"
 	"boba/internal/authproto"
 	"boba/internal/authproto/recovery"
 )
 
-func developmentManifestFixture(t *testing.T, origin, clientID string) localRefreshConfig {
+func developmentManifestFixture(t *testing.T, origin, clientID string, withSender ...bool) localRefreshConfig {
 	t.Helper()
 	rootPublic, rootPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer clear(rootPrivate)
-	sender, err := recovery.GeneratePrivateKey()
+	var raw [32]byte
+	rand.Read(raw[:])
+	defer clear(raw[:])
+	sender, err := recovery.ImportPrivateKey(raw[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,10 +54,79 @@ func developmentManifestFixture(t *testing.T, origin, clientID string) localRefr
 	if err := os.WriteFile(signaturePath, []byte(base64.RawURLEncoding.EncodeToString(ed25519.Sign(rootPrivate, body))), 0600); err != nil {
 		t.Fatal(err)
 	}
-	return localRefreshConfig{origin: origin, clientID: clientID,
+	config := localRefreshConfig{origin: origin, clientID: clientID,
 		rootPublic: base64.RawURLEncoding.EncodeToString(rootPublic), rootEpoch: "1",
 		rootNotBefore: now.Add(-5 * time.Minute).Unix(), manifestFile: manifestPath,
 		manifestSignatureFile: signaturePath}
+	if len(withSender) != 0 && withSender[0] {
+		config.senderKeyID = senderID
+		config.senderKeyFile = filepath.Join(directory, "private.key")
+		var encoded [43]byte
+		defer clear(encoded[:])
+		base64.RawURLEncoding.Encode(encoded[:], raw[:])
+		if err := os.WriteFile(config.senderKeyFile, encoded[:], 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return config
+}
+
+func TestDevelopmentLiveRefreshConfiguration(t *testing.T) {
+	makeBroker := func() *authbroker.Broker {
+		b, err := authbroker.NewGitHub("https://broker.example", "fixture-app", "fixture-secret-only-in-test", false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	getenv := func(name string) string {
+		var raw [32]byte
+		raw[0] = 1
+		if name == "BOBA_AUTH_REFRESH_FINGERPRINT_KEY" {
+			raw[0] = 2
+		}
+		return base64.RawURLEncoding.EncodeToString(raw[:])
+	}
+	config := developmentManifestFixture(t, "https://broker.example", "fixture-app", true)
+	config.database, config.authority = filepath.Join(t.TempDir(), "store.db"), filepath.Join(t.TempDir(), "authority.db")
+	config.create = true
+	for _, variant := range []localRefreshConfig{
+		{senderKeyFile: config.senderKeyFile, senderKeyID: config.senderKeyID},
+		func() localRefreshConfig { c := config; c.senderKeyID = ""; return c }(),
+		func() localRefreshConfig { c := config; c.senderKeyFile = "relative.key"; return c }(),
+	} {
+		store, err := configureLocalRefresh(context.Background(), makeBroker(), variant, false, getenv)
+		if err == nil || store != nil {
+			t.Fatal("invalid live refresh startup accepted")
+		}
+	}
+	store, err := configureLocalRefresh(context.Background(), makeBroker(), config, false, getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	config.create = false
+	config.senderKeyID = authproto.Random()
+	if store, err := configureLocalRefresh(context.Background(), makeBroker(), config, false, getenv); err == nil || store != nil {
+		t.Fatal("mismatched sender key ID accepted at startup")
+	}
+	tree := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tree, ".git"), []byte("workspace marker"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := os.ReadFile(config.senderKeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(fixture)
+	if err := os.WriteFile(filepath.Join(tree, "private.key"), fixture, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readDevelopmentSenderKey(filepath.Join(tree, "private.key")); err == nil {
+		t.Fatal("repository path accepted")
+	}
 }
 
 func TestLoadDevelopmentManifestValidatesPublicTrustAndSignature(t *testing.T) {

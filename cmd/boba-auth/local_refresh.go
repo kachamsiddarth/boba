@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 
 	"boba/internal/authbroker"
@@ -20,19 +21,20 @@ import (
 )
 
 type localRefreshConfig struct {
-	database, authority   string
-	create                bool
-	origin, clientID      string
-	rootPublic            string
-	rootEpoch             string
-	rootNotBefore         int64
-	manifestFile          string
-	manifestSignatureFile string
+	database, authority        string
+	create                     bool
+	origin, clientID           string
+	rootPublic                 string
+	rootEpoch                  string
+	rootNotBefore              int64
+	manifestFile               string
+	manifestSignatureFile      string
+	senderKeyFile, senderKeyID string
 }
 
 func configureLocalRefresh(ctx context.Context, broker *authbroker.Broker, config localRefreshConfig, fake bool, getenv func(string) string) (*refreshstore.Local, error) {
 	if config.database == "" && config.authority == "" && !config.create {
-		if config.hasManifestConfig() {
+		if config.hasManifestConfig() || config.senderKeyFile != "" || config.senderKeyID != "" {
 			return nil, errors.New("development manifest trust requires a refresh store")
 		}
 		return nil, nil
@@ -43,6 +45,16 @@ func configureLocalRefresh(ctx context.Context, broker *authbroker.Broker, confi
 	bootstrap, err := loadDevelopmentManifest(config)
 	if err != nil {
 		return nil, err
+	}
+	var sender recovery.PrivateKey
+	if config.senderKeyFile != "" || config.senderKeyID != "" {
+		if config.senderKeyFile == "" || !authproto.Valid(config.senderKeyID) {
+			return nil, errors.New("provide both a development refresh sender key file and sender key ID")
+		}
+		sender, err = readDevelopmentSenderKey(config.senderKeyFile)
+		if err != nil {
+			return nil, err
+		}
 	}
 	seed, err := localSecret(getenv("BOBA_AUTH_PROTOCOL_SEED"))
 	defer clear(seed[:])
@@ -68,7 +80,61 @@ func configureLocalRefresh(ctx context.Context, broker *authbroker.Broker, confi
 		_ = store.Close()
 		return nil, errors.New("could not enable development enrollment, manifest, and refresh routes")
 	}
+	if config.senderKeyFile != "" {
+		if err := broker.EnableGitHubRefresh(ctx, config.senderKeyID, sender); err != nil {
+			_ = store.Close()
+			return nil, err
+		}
+	}
 	return store, nil
+}
+
+var errDevelopmentSenderKey = errors.New("provide a private regular X25519 key file at an absolute path outside the repository")
+
+func readDevelopmentSenderKey(path string) (recovery.PrivateKey, error) {
+	var empty recovery.PrivateKey
+	if !filepath.IsAbs(path) || insideSourceTree(path) {
+		return empty, errDevelopmentSenderKey
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || !filepath.IsAbs(resolved) || insideSourceTree(resolved) {
+		return empty, errDevelopmentSenderKey
+	}
+	info, err := os.Stat(resolved)
+	const encodedLength = 43
+	if err != nil || !info.Mode().IsRegular() || info.Size() != encodedLength ||
+		(runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
+		return empty, errDevelopmentSenderKey
+	}
+	data, err := readLimitedLocal(resolved, encodedLength)
+	defer clear(data)
+	if err != nil || len(data) != encodedLength {
+		return empty, errDevelopmentSenderKey
+	}
+	var raw [32]byte
+	defer clear(raw[:])
+	n, err := base64.RawURLEncoding.Strict().Decode(raw[:], data)
+	if err != nil || n != len(raw) {
+		return empty, errDevelopmentSenderKey
+	}
+	key, err := recovery.ImportPrivateKey(raw[:])
+	if err != nil {
+		return empty, errDevelopmentSenderKey
+	}
+	return key, nil
+}
+
+func insideSourceTree(path string) bool {
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		for _, marker := range []string{".git", "go.mod"} {
+			if _, err := os.Lstat(filepath.Join(dir, marker)); !os.IsNotExist(err) {
+				return true
+			}
+		}
+		if dir == filepath.Dir(dir) {
+			return false
+		}
+	}
 }
 
 func (c localRefreshConfig) hasManifestConfig() bool {

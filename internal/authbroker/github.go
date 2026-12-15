@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -118,14 +117,7 @@ func (g *githubIssuer) exchange(ctx context.Context, id string, box []byte, veri
 	if err != nil {
 		return grant, err
 	}
-	result := struct {
-		Error            string `json:"error"`
-		AccessToken      string `json:"access_token"`
-		RefreshToken     string `json:"refresh_token"`
-		ExpiresIn        int64  `json:"expires_in"`
-		RefreshExpiresIn int64  `json:"refresh_token_expires_in"`
-		Type             string `json:"token_type"`
-	}{}
+	var result githubTokenReply
 	if err := decodeGitHub(data, &result); err != nil {
 		return grant, err
 	}
@@ -139,26 +131,12 @@ func (g *githubIssuer) exchange(ctx context.Context, id string, box []byte, veri
 		return grant, errGitHubResponse
 	}
 
-	userReq, err := http.NewRequestWithContext(ctx, http.MethodGet, githubUser, nil)
+	accountID, login, err := g.account(ctx, result.AccessToken)
 	if err != nil {
-		return grant, errGitHubUnavailable
-	}
-	userReq.Header.Set("Authorization", "Bearer "+result.AccessToken)
-	userReq.Header.Set("Accept", "application/vnd.github+json")
-	userReq.Header.Set("X-GitHub-Api-Version", "2026-03-10")
-	data, err = g.request(userReq)
-	if err != nil {
-		return grant, err
-	}
-	var account struct {
-		ID    int64  `json:"id"`
-		Login string `json:"login"`
-	}
-	if err := decodeGitHub(data, &account); err != nil {
 		return grant, err
 	}
 	return authproto.GitHubGrant{
-		ClientID: g.id, ConnectionID: id, AccountID: strconv.FormatInt(account.ID, 10), Login: account.Login,
+		ClientID: g.id, ConnectionID: id, AccountID: accountID, Login: login,
 		AccessToken: result.AccessToken, RefreshToken: result.RefreshToken,
 		AccessExpires: now.Unix() + result.ExpiresIn, RefreshExpires: now.Unix() + result.RefreshExpiresIn,
 	}, nil
