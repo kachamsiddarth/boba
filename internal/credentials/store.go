@@ -276,6 +276,10 @@ func (s *Store) cleanupKey(name string, ref KeyRef) error {
 }
 
 func cloneProfile(p Profile) Profile {
+	if p.Acknowledged != nil {
+		archive := *p.Acknowledged
+		p.Acknowledged = &archive
+	}
 	if p.Pending != nil {
 		pending := *p.Pending
 		p.Pending = &pending

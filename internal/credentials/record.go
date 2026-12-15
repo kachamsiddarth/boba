@@ -57,7 +57,18 @@ type PendingRefresh struct {
 	Stage              RefreshStage
 	PreparedAt         time.Time
 	Pin                OperationPin
+	RecipientPublic    [32]byte
+	RetainUntil        int64
+	CommitReceipt      string
 }
+
+func (PendingRefresh) Format(w fmt.State, _ rune) {
+	_, _ = io.WriteString(w, "[refresh journal redacted]")
+}
+
+func (PendingRefresh) LogValue() slog.Value { return slog.StringValue("[refresh journal redacted]") }
+
+func (PendingRefresh) MarshalJSON() ([]byte, error) { return nil, ErrInvalidProfile }
 
 type Profile struct {
 	AccountID      string
@@ -72,6 +83,7 @@ type Profile struct {
 	Pending        *PendingRefresh
 	Enrollment     *Enrollment
 	Trust          *ManifestTrustState
+	Acknowledged   *PendingRefresh
 }
 
 type Enrollment struct {
@@ -165,6 +177,17 @@ func encodeProfile(p Profile) ([]byte, error) {
 	if version3 {
 		data = appendField(data, trustData)
 		data = appendField(data, pinData)
+		if p.Pending != nil && p.Pending.RetainUntil != 0 {
+			data = append(data, p.Pending.RecipientPublic[:]...)
+			data = binary.BigEndian.AppendUint64(data, uint64(p.Pending.RetainUntil))
+			data = appendField(data, p.Pending.CommitReceipt)
+		}
+		if p.Acknowledged != nil {
+			archive := p.Acknowledged
+			data = appendField(data, encodePin(archive.Pin))
+			data = append(data, archive.RecipientPublic[:]...)
+			data = binary.BigEndian.AppendUint64(data, uint64(archive.RetainUntil))
+		}
 	}
 	if len(data) > maxBlob {
 		clear(data)
@@ -213,9 +236,28 @@ func decodeProfile(data []byte) (Profile, error) {
 			if p.Pending == nil || !decodePin(pin, &p.Pending.Pin) {
 				return Profile{}, ErrCorrupt
 			}
+			if len(r.data) != 0 {
+				copy(p.Pending.RecipientPublic[:], r.take(32))
+				p.Pending.RetainUntil = int64(r.number())
+				p.Pending.CommitReceipt = r.field()
+				if p.Pending.RetainUntil == 0 {
+					return Profile{}, ErrCorrupt
+				}
+			}
 		}
 		if trust == "" && pin == "" {
 			return Profile{}, ErrCorrupt
+		}
+		if len(r.data) != 0 {
+			a := &PendingRefresh{Stage: RefreshAwaitingAcknowledgment}
+			if !decodePin(r.field(), &a.Pin) {
+				return Profile{}, ErrCorrupt
+			}
+			copy(a.RecipientPublic[:], r.take(32))
+			a.RetainUntil = int64(r.number())
+			a.OperationID, a.ExpectedGeneration = a.Pin.OperationID, a.Pin.Generation
+			a.RecoveryKeyRef = a.Binding().target()
+			p.Acknowledged = a
 		}
 	}
 	if r.invalid || len(r.data) != 0 || !validProfile(p) {
@@ -239,6 +281,16 @@ func validProfile(p Profile) bool {
 	if p.Trust != nil && !p.Trust.matches(p, p.Trust.Profile) {
 		return false
 	}
+	if a := p.Acknowledged; a != nil {
+		b := a.Binding()
+		if _, err := b.canonical(); err != nil || p.Trust == nil || !a.Pin.valid(true) || !a.Pin.Trust.matches(p, p.Trust.Profile) ||
+			a.Pin.Trust.Root != p.Trust.Root || a.Pin.Trust.Head.Version() > p.Trust.Head.Version() ||
+			a.ExpectedGeneration >= p.Generation || a.OperationID != a.Pin.OperationID || a.RecoveryKeyRef != b.target() ||
+			a.Stage != RefreshAwaitingAcknowledgment || !a.PreparedAt.IsZero() || a.CommitReceipt != "" ||
+			(p.Pending != nil && p.Pending.RetainUntil == 0) {
+			return false
+		}
+	}
 	pending := p.Pending
 	if pending == nil {
 		return true
@@ -246,13 +298,25 @@ func validProfile(p Profile) bool {
 	if !validText(pending.OperationID, 128) || !validText(pending.RecoveryKeyRef, 128) || !validTime(pending.PreparedAt) {
 		return false
 	}
-	if pending.Pin != (OperationPin{}) && (p.Trust == nil || !pending.Pin.valid(true) ||
+	if pending.Pin != (OperationPin{}) && (p.Trust == nil || !pending.Pin.valid(pending.Pin.LeaseDigest != "") ||
 		pending.Pin.Trust.Profile != p.Trust.Profile || pending.Pin.Trust.ConnectionID != p.ConnectionID ||
 		pending.Pin.Trust.AccountID != p.AccountID || pending.Pin.Trust.Root != p.Trust.Root ||
 		pending.Pin.Trust.ProtocolKeyID != p.Trust.ProtocolKeyID || pending.Pin.Trust.SigningKeyID != p.Trust.SigningKeyID ||
 		pending.Pin.Trust.Head.Version() > p.Trust.Head.Version() ||
 		(pending.Pin.Trust.Head.Version() == p.Trust.Head.Version() && pending.Pin.Trust.Head != p.Trust.Head) ||
 		pending.Pin.OperationID != pending.OperationID || pending.Pin.Generation != pending.ExpectedGeneration) {
+		return false
+	}
+	if pending.RetainUntil != 0 {
+		if _, err := pending.Binding().canonical(); err != nil || pending.Pin == (OperationPin{}) ||
+			pending.RecoveryKeyRef != pending.Binding().target() ||
+			(pending.Stage != RefreshPrepared && pending.Pin.LeaseDigest == "") ||
+			(pending.Stage == RefreshAwaitingAcknowledgment && !authproto.Valid(pending.CommitReceipt)) ||
+			(pending.Stage != RefreshAwaitingAcknowledgment && pending.CommitReceipt != "") {
+			return false
+		}
+	} else if pending.CommitReceipt != "" || pending.RecipientPublic != ([32]byte{}) ||
+		(pending.Pin != (OperationPin{}) && pending.Pin.LeaseDigest == "") {
 		return false
 	}
 	switch pending.Stage {

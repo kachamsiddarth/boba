@@ -58,6 +58,13 @@ type OperationKeyBinding struct {
 // discarded. Copying a candidate shares its one-shot state.
 type OperationKeyCandidate struct{ material *operationKeyMaterial }
 
+func (p PendingRefresh) Binding() OperationKeyBinding {
+	t := p.Pin.Trust
+	return OperationKeyBinding{Profile: t.Profile, AppID: t.Root.ClientID, ConnectionID: t.ConnectionID,
+		OperationID: p.OperationID, ExpectedGeneration: p.ExpectedGeneration, RecipientPublic: p.RecipientPublic,
+		RetainUntil: p.RetainUntil, Pin: p.Pin}
+}
+
 type operationKeyMaterial struct {
 	operation string
 	public    [32]byte
@@ -217,6 +224,19 @@ func (s *Store) withOperationKey(ctx context.Context, binding OperationKeyBindin
 // CreateOperationKey consumes the candidate and never overwrites a vault entry.
 // The current profile must still match and have no recorded pending refresh.
 func (s *Store) CreateOperationKey(ctx context.Context, binding OperationKeyBinding, candidate OperationKeyCandidate) error {
+	return s.createOperationKey(ctx, binding, candidate, time.Time{})
+}
+
+// PrepareOperation persists the key before publishing its journal while holding
+// the same profile mutex. No broker lease request can precede publication.
+func (s *Store) PrepareOperation(ctx context.Context, binding OperationKeyBinding, candidate OperationKeyCandidate, at time.Time) error {
+	if !validTime(at) || !binding.Pin.valid(false) {
+		return ErrOperationKeyInvalid
+	}
+	return s.createOperationKey(ctx, binding, candidate, at)
+}
+
+func (s *Store) createOperationKey(ctx context.Context, binding OperationKeyBinding, candidate OperationKeyCandidate, at time.Time) error {
 	return s.withOperationKey(ctx, binding, func(b OperationKeyBinding, profile, name string) error {
 		m := candidate.material
 		if m == nil || m.operation != b.OperationID || m.public != b.RecipientPublic {
@@ -266,7 +286,23 @@ func (s *Store) CreateOperationKey(ctx context.Context, binding OperationKeyBind
 		if len(protected) > maxBlob {
 			return ErrOperationKeySize
 		}
-		return sanitize(s.vault.replace(name, protected), ErrVaultUnavailable)
+		if err := s.vault.replace(name, protected); err != nil {
+			if at.IsZero() {
+				return ErrVaultUnavailable
+			}
+			got, readErr := s.readProtectedKey(name)
+			defer clear(got)
+			if readErr != nil {
+				return ErrVaultUnavailable
+			}
+			if _, err := s.openOperationKey(b, name, got); err != nil {
+				return ErrVaultUnavailable
+			}
+		}
+		if at.IsZero() {
+			return nil
+		}
+		return s.publishOperation(profile, name, current, b, at)
 	})
 }
 
@@ -274,14 +310,14 @@ func (s *Store) CreateOperationKey(ctx context.Context, binding OperationKeyBind
 // key and exact bound lease under the profile mutex. It never dispatches.
 func (s *Store) RecordOperationPin(ctx context.Context, binding OperationKeyBinding, at time.Time) error {
 	return s.withOperationKey(ctx, binding, func(b OperationKeyBinding, profile, name string) error {
-		if !b.Pin.valid(true) || !validTime(at) {
+		if !b.Pin.valid(b.Pin.LeaseDigest != "") || !validTime(at) {
 			return ErrOperationKeyInvalid
 		}
 		current, err := s.read(profile)
 		if err != nil {
 			return err
 		}
-		if current.Trust == nil || *current.Trust != b.Pin.Trust || current.ConnectionID != b.ConnectionID ||
+		if !matchesOperationTrust(current, b) || current.ConnectionID != b.ConnectionID ||
 			current.Generation != b.ExpectedGeneration {
 			return ErrOperationKeyInvalid
 		}
@@ -290,7 +326,13 @@ func (s *Store) RecordOperationPin(ctx context.Context, binding OperationKeyBind
 				current.Pending.OperationID == b.OperationID {
 				return nil
 			}
-			return ErrConnectionMismatch
+			previous := b.Pin
+			previous.Lease, previous.LeaseDigest = authproto.RefreshLease{}, ""
+			if b.Pin.LeaseDigest == "" || current.Pending.Stage != RefreshPrepared ||
+				current.Pending.Pin != previous || current.Pending.RecoveryKeyRef != name ||
+				current.Pending.RetainUntil != b.RetainUntil || current.Pending.RecipientPublic != b.RecipientPublic {
+				return ErrConnectionMismatch
+			}
 		}
 		protected, err := s.readProtectedKey(name)
 		defer clear(protected)
@@ -300,22 +342,27 @@ func (s *Store) RecordOperationPin(ctx context.Context, binding OperationKeyBind
 		if _, err := s.openOperationKey(b, name, protected); err != nil {
 			return err
 		}
-		current.Pending = &PendingRefresh{OperationID: b.OperationID, RecoveryKeyRef: name,
-			ExpectedGeneration: b.ExpectedGeneration, Stage: RefreshPrepared, PreparedAt: at, Pin: b.Pin}
-		data, err := encodeProfile(current)
-		if err != nil {
-			return err
-		}
-		defer clear(data)
-		if err := s.vault.replace(profile, data); err != nil {
-			got, readErr := s.vault.read(profile)
-			defer clear(got)
-			if readErr != nil || !bytes.Equal(got, data) {
-				return ErrVaultUnavailable
-			}
-		}
-		return nil
+		return s.publishOperation(profile, name, current, b, at)
 	})
+}
+
+func (s *Store) publishOperation(profile, name string, current Profile, b OperationKeyBinding, at time.Time) error {
+	current.Pending = &PendingRefresh{OperationID: b.OperationID, RecoveryKeyRef: name,
+		ExpectedGeneration: b.ExpectedGeneration, Stage: RefreshPrepared, PreparedAt: at, Pin: b.Pin,
+		RetainUntil: b.RetainUntil, RecipientPublic: b.RecipientPublic}
+	data, err := encodeProfile(current)
+	if err != nil {
+		return err
+	}
+	defer clear(data)
+	if err := s.vault.replace(profile, data); err != nil {
+		got, readErr := s.vault.read(profile)
+		defer clear(got)
+		if readErr != nil || !bytes.Equal(got, data) {
+			return ErrVaultUnavailable
+		}
+	}
+	return nil
 }
 
 // BindOperationLease replaces the protected record once with the exact
@@ -340,7 +387,7 @@ func (s *Store) BindOperationLease(ctx context.Context, binding OperationKeyBind
 		if err != nil {
 			return err
 		}
-		if current.Trust == nil || *current.Trust != b.Pin.Trust || current.ConnectionID != b.ConnectionID ||
+		if !matchesOperationTrust(current, b) || current.ConnectionID != b.ConnectionID ||
 			current.Generation != b.ExpectedGeneration {
 			return ErrOperationKeyInvalid
 		}
@@ -409,6 +456,14 @@ func (s *Store) readProtectedKey(name string) ([]byte, error) {
 		return nil, err
 	}
 	return data, nil
+}
+
+func matchesOperationTrust(current Profile, b OperationKeyBinding) bool {
+	t := b.Pin.Trust
+	if current.Trust == nil || !t.matches(current, b.Profile) || current.Trust.Root != t.Root {
+		return false
+	}
+	return current.Trust.Head.Version() > t.Head.Version() || current.Trust.Head == t.Head
 }
 
 func (s *Store) openOperationKey(b OperationKeyBinding, name string, protected []byte) (recovery.PrivateKey, error) {

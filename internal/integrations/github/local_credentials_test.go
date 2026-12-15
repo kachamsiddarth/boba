@@ -16,6 +16,47 @@ type localTestStore struct {
 	err     error
 }
 
+type testRefreshAccess struct {
+	eligible bool
+	calls    int
+}
+
+func (r *testRefreshAccess) CanRefresh(credentials.Profile, credentials.ProfileID) bool {
+	return r.eligible
+}
+
+func (r *testRefreshAccess) AccessToken(_ context.Context, id credentials.ProfileID, account, connection string) (string, error) {
+	r.calls++
+	if id.Name != "work" || account != "1234" || !authproto.Valid(connection) {
+		return "", ErrCredentials
+	}
+	return "refreshed-fixture", nil
+}
+
+func TestExpiredGitHubProfileDelegatesToRefresh(t *testing.T) {
+	now := time.Now()
+	store := &localTestStore{profile: credentials.Profile{AccountID: "1234", AccountLogin: "fixture",
+		ConnectionID: authproto.Random(), AccessToken: "access-fixture", RefreshToken: "refresh-fixture",
+		AccessExpires: now.Add(-time.Minute), RefreshExpires: now.Add(time.Hour)}}
+	local, err := NewLocalCredentials("fixture-app", store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refresh := &testRefreshAccess{eligible: true}
+	local = local.WithRefresh(refresh)
+	source, err := local.Source("work")
+	if err != nil || refresh.calls != 0 {
+		t.Fatal("registration performed refresh or rejected a refreshable profile", err)
+	}
+	if token, err := source.Token(context.Background()); err != nil || token != "refreshed-fixture" || refresh.calls != 1 {
+		t.Fatal("token source did not invoke coordinator", err)
+	}
+	refresh.eligible = false
+	if _, err := local.Source("work"); !errors.Is(err, errExpired) {
+		t.Fatal("unrefreshable profile was admitted", err)
+	}
+}
+
 func (s *localTestStore) Read(ctx context.Context, id credentials.ProfileID) (credentials.Profile, error) {
 	if err := ctx.Err(); err != nil {
 		return credentials.Profile{}, err

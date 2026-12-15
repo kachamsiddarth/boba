@@ -26,6 +26,12 @@ type ProfileStore interface {
 type LocalCredentials struct {
 	registration string
 	store        ProfileStore
+	refresh      RefreshAccess
+}
+
+type RefreshAccess interface {
+	CanRefresh(credentials.Profile, credentials.ProfileID) bool
+	AccessToken(context.Context, credentials.ProfileID, string, string) (string, error)
 }
 
 func NewLocalCredentials(clientID string, store ProfileStore) (*LocalCredentials, error) {
@@ -40,6 +46,12 @@ func NewLocalCredentials(clientID string, store ProfileStore) (*LocalCredentials
 		store = local
 	}
 	return &LocalCredentials{registration: authproto.GitHubRegistration(clientID), store: store}, nil
+}
+
+func (c *LocalCredentials) WithRefresh(refresh RefreshAccess) *LocalCredentials {
+	copy := *c
+	copy.refresh = refresh
+	return &copy
 }
 
 func (c *LocalCredentials) id(name string) credentials.ProfileID {
@@ -66,7 +78,7 @@ func (c *LocalCredentials) Disconnect(ctx context.Context, name string) error {
 func (c *LocalCredentials) Source(name string) (TokenSource, error) {
 	id := c.id(name)
 	profile, err := c.read(context.Background(), id)
-	if err != nil {
+	if err != nil && !(errors.Is(err, errExpired) && c.refresh != nil && c.refresh.CanRefresh(profile, id)) {
 		return nil, err
 	}
 	return localToken{c, id, profile.AccountID, profile.ConnectionID}, nil
@@ -79,7 +91,8 @@ func (c *LocalCredentials) read(ctx context.Context, id credentials.ProfileID) (
 	}
 	if !authproto.ValidGitHubAccount(profile.AccountID, profile.AccountLogin) || !authproto.Valid(profile.ConnectionID) ||
 		!authproto.ValidGitHubToken(profile.AccessToken) || !authproto.ValidGitHubToken(profile.RefreshToken) ||
-		profile.AccessToken == profile.RefreshToken || profile.AccessExpires.IsZero() || profile.RefreshExpires.IsZero() || profile.Pending != nil {
+		profile.AccessToken == profile.RefreshToken || profile.AccessExpires.IsZero() || profile.RefreshExpires.IsZero() ||
+		(profile.Pending != nil && (c.refresh == nil || !c.refresh.CanRefresh(profile, id))) {
 		return credentials.Profile{}, credentials.ErrCorrupt
 	}
 	if e := profile.Enrollment; e != nil {
@@ -104,11 +117,14 @@ type localToken struct {
 
 func (s localToken) Token(ctx context.Context) (string, error) {
 	profile, err := s.credentials.read(ctx, s.id)
-	if err != nil {
+	if err != nil && !(errors.Is(err, errExpired) && s.credentials.refresh != nil && s.credentials.refresh.CanRefresh(profile, s.id)) {
 		return "", err
 	}
 	if profile.AccountID != s.accountID || profile.ConnectionID != s.connectionID {
 		return "", ErrCredentials
+	}
+	if s.credentials.refresh != nil && s.credentials.refresh.CanRefresh(profile, s.id) {
+		return s.credentials.refresh.AccessToken(ctx, s.id, s.accountID, s.connectionID)
 	}
 	return profile.AccessToken, nil
 }

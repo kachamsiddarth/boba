@@ -46,6 +46,10 @@ func ProjectReleaseTrust(origin, app string) (ReleaseTrust, error) {
 	return DevelopmentReleaseTrust(origin, app, projectProtocolKey, projectRootPublicKey, projectRootEpoch, at)
 }
 
+func ProjectGitHubReleaseTrust(app string) (ReleaseTrust, error) {
+	return ProjectReleaseTrust(projectBrokerOrigin, app)
+}
+
 // DevelopmentReleaseTrust accepts explicitly provisioned public pins. Callers
 // must obtain them out of band from the operator of the development broker.
 func DevelopmentReleaseTrust(origin, app, protocolKey, rootKey, epoch string, notBefore int64) (ReleaseTrust, error) {
@@ -90,6 +94,11 @@ func (t ReleaseTrust) public() ed25519.PublicKey {
 
 func (c *Client) manifestVersion(ctx context.Context, root authproto.ManifestTrust, head authproto.ManifestHead,
 	connection recovery.Connection, at time.Time) (recovery.Manifest, error) {
+	return c.readManifest(ctx, root, head, connection, at, nil)
+}
+
+func (c *Client) readManifest(ctx context.Context, root authproto.ManifestTrust, head authproto.ManifestHead,
+	connection recovery.Connection, at time.Time, verified **recovery.Trust) (recovery.Manifest, error) {
 	if !head.MatchesTrust(root) || root.Origin != c.origin || at.Unix() < root.NotBefore {
 		return recovery.Manifest{}, ErrManifestTrust
 	}
@@ -130,12 +139,16 @@ func (c *Client) manifestVersion(ctx context.Context, root authproto.ManifestTru
 	if err != nil {
 		return recovery.Manifest{}, ErrManifestTrust
 	}
-	if _, err := recovery.NewTrust(connection, public, body, signature, at); err != nil {
+	trust, err := recovery.NewTrust(connection, public, body, signature, at)
+	if err != nil {
 		return recovery.Manifest{}, ErrManifestTrust
 	}
 	var manifest recovery.Manifest
 	if json.Unmarshal(body, &manifest) != nil || manifest.Version != head.ManifestVersion {
 		return recovery.Manifest{}, ErrManifestTrust
+	}
+	if verified != nil {
+		*verified = trust
 	}
 	return manifest, nil
 }
@@ -165,7 +178,14 @@ func (c *Client) freshManifest(ctx context.Context, store enrollmentProfiles, p 
 	if err != nil {
 		return authproto.ManifestHead{}, recovery.Manifest{}, err
 	}
-	return c.fetchManifest(ctx, p, key)
+	head, manifest, err := c.fetchManifest(ctx, p, key)
+	if err != nil && p.Pending != nil && p.Pending.Stage == credentials.RefreshDispatched && p.Generation < ^uint64(0) {
+		// A durable broker commit advances the broker generation before the
+		// client can recover it. Only a request-bound signed head is accepted.
+		p.Generation++
+		return c.fetchManifest(ctx, p, key)
+	}
+	return head, manifest, err
 }
 
 func (c *Client) fetchManifest(ctx context.Context, p credentials.Profile, key authproto.Signer) (authproto.ManifestHead, recovery.Manifest, error) {
@@ -318,8 +338,9 @@ func (c *Client) RefreshManifestTrust(ctx context.Context, store trustProfiles, 
 	if err != nil {
 		return ManifestView{}, err
 	}
-	if err := store.AdvanceManifestTrust(ctx, id, *p.Trust, head, time.Now().Unix()); err != nil {
-		return ManifestView{}, err
+	advanceErr := store.AdvanceManifestTrust(ctx, id, *p.Trust, head, time.Now().Unix())
+	if advanceErr != nil && !errors.Is(advanceErr, credentials.ErrVaultUnavailable) && !errors.Is(advanceErr, credentials.ErrLockUnavailable) {
+		return ManifestView{}, advanceErr
 	}
 	var updated credentials.Profile
 	if err := store.WithProfile(ctx, id, func(edit *credentials.Edit) error {
@@ -339,6 +360,11 @@ func (c *Client) RefreshManifestTrust(ctx context.Context, store trustProfiles, 
 // verified manifest. It does not dispatch, store tokens, or coordinate refresh.
 func (c *Client) VerifyLeasePin(view ManifestView, leaseBody, requestBody []byte, headers http.Header,
 	status int, operation string, generation uint64, recipient [32]byte) (credentials.OperationPin, error) {
+	return c.verifyLeasePin(view, leaseBody, requestBody, headers, status, operation, generation, recipient, false)
+}
+
+func (c *Client) verifyLeasePin(view ManifestView, leaseBody, requestBody []byte, headers http.Header,
+	status int, operation string, generation uint64, recipient [32]byte, allowExpired bool) (credentials.OperationPin, error) {
 	if view.client != c || c.trust == nil || !authproto.VerifyLeaseResponse(c.trust.public(), status, headers,
 		leaseBody, requestBody, c.origin+"/v1/github/refresh/lease", authproto.LeaseV2SignatureTag, time.Now().Unix()) {
 		return credentials.OperationPin{}, ErrManifestTrust
@@ -355,7 +381,7 @@ func (c *Client) VerifyLeasePin(view ManifestView, leaseBody, requestBody []byte
 		lease.RecipientKeyID != recipientID || lease.ManifestRootKeyID != view.trust.Root.RootKeyID ||
 		lease.ManifestRootEpoch != view.trust.Root.RootEpoch || lease.ManifestVersion != view.trust.Head.ManifestVersion ||
 		lease.ManifestDigest != view.trust.Head.ManifestDigest || issued > time.Now().Unix()+10 ||
-		time.Now().Unix() >= claim || view.manifest.NotBefore > issued || view.manifest.ExpiresAt <= until {
+		(!allowExpired && time.Now().Unix() >= claim) || view.manifest.NotBefore > issued || view.manifest.ExpiresAt <= until {
 		return credentials.OperationPin{}, ErrManifestTrust
 	}
 	for _, key := range view.manifest.Keys {

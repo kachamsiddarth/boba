@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"boba/internal/agent"
+	"boba/internal/authflow"
 	"boba/internal/config"
 	"boba/internal/contextwindow"
+	"boba/internal/credentials"
 	"boba/internal/integrations"
 	"boba/internal/integrations/github"
 	"boba/internal/llm"
@@ -186,10 +188,18 @@ func (a *Application) startIntegrations(registry *tools.Registry) (*integrations
 	profile := cfg.ProfileName()
 	provider := a.githubCredentials
 	if provider == nil {
-		local, err := github.NewLocalCredentials(cfg.EffectiveClientID(), nil)
+		store, err := credentials.OpenLocal()
 		if err != nil {
 			a.logger.Warn("GitHub tools unavailable", "profile", profile, "reason", github.CredentialDiagnostic(err))
 			return nil, nil
+		}
+		local, err := github.NewLocalCredentials(cfg.EffectiveClientID(), store)
+		if err != nil {
+			a.logger.Warn("GitHub tools unavailable", "profile", profile, "reason", github.CredentialDiagnostic(err))
+			return nil, nil
+		}
+		if coordinator, err := authflow.NewProjectRefreshCoordinator(cfg.EffectiveClientID(), store); err == nil {
+			local = local.WithRefresh(coordinator)
 		}
 		provider = local
 	}

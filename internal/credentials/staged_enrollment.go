@@ -116,7 +116,7 @@ func (s *Store) StageEnrollment(ctx context.Context, id ProfileID, replace bool,
 		if err != nil {
 			return err
 		}
-		if !replace || current.Pending != nil || !enrollmentMatchesProfileID(current, id) {
+		if !replace || current.Pending != nil || current.Acknowledged != nil || !enrollmentMatchesProfileID(current, id) {
 			return ErrConnectionMismatch
 		}
 		return nil
@@ -155,7 +155,7 @@ func (s *Store) StageEnrollment(ctx context.Context, id ProfileID, replace bool,
 		if readErr != nil && !errors.Is(readErr, ErrNotFound) {
 			return readErr
 		}
-		if hash != previous || (readErr == nil && (current.AccountID != p.AccountID || current.Pending != nil)) {
+		if hash != previous || (readErr == nil && (current.AccountID != p.AccountID || current.Pending != nil || current.Acknowledged != nil)) {
 			return ErrConnectionMismatch
 		}
 		// An ambiguous write might have published the key reference.

@@ -35,6 +35,27 @@ type testEnrollmentVault struct {
 	outcome string
 }
 
+type coordinatorIssuer func(context.Context, string) ([]byte, error)
+
+func (f coordinatorIssuer) Refresh(ctx context.Context, token string) ([]byte, error) {
+	return f(ctx, token)
+}
+
+type coordinatorSender struct {
+	key             recovery.PrivateKey
+	root            ed25519.PublicKey
+	body, signature []byte
+}
+
+func (s coordinatorSender) Pin(_ context.Context, op recovery.Operation, now time.Time) (recovery.Pin, recovery.PrivateKey, error) {
+	trust, err := recovery.NewTrust(op.Connection, s.root, s.body, s.signature, now)
+	if err != nil {
+		return recovery.Pin{}, recovery.PrivateKey{}, err
+	}
+	pin, err := trust.Pin(op, now)
+	return pin, s.key, err
+}
+
 func (s *testEnrollmentVault) StageEnrollment(ctx context.Context, id credentials.ProfileID, replace bool, authorize func(credentials.SigningKey) (credentials.Profile, error)) error {
 	err := s.Store.StageEnrollment(ctx, id, replace, func(key credentials.SigningKey) (credentials.Profile, error) {
 		p, err := authorize(key)
@@ -75,7 +96,8 @@ func TestGitHubEnrollmentLifecycleWithFakeIssuer(t *testing.T) {
 		t.Skip("enable disposable Windows CNG and vault fixtures")
 	}
 	ctx := context.Background()
-	registry, err := refreshstore.CreateLocal(ctx, filepath.Join(t.TempDir(), "enrollment.db"), filepath.Join(t.TempDir(), "authority.db"))
+	registryPath := filepath.Join(t.TempDir(), "enrollment.db")
+	registry, err := refreshstore.CreateLocal(ctx, registryPath, filepath.Join(t.TempDir(), "authority.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +150,26 @@ func TestGitHubEnrollmentLifecycleWithFakeIssuer(t *testing.T) {
 		authbroker.ManifestBootstrap{Trust: rootTrust, Snapshots: []refreshstore.ManifestSnapshot{snapshot}}); err != nil {
 		t.Fatal(err)
 	}
-	server.Config.Handler = broker
+	var rotations atomic.Int32
+	var uncertain atomic.Bool
+	if err := broker.EnableRefreshWorkerForTesting(coordinatorIssuer(func(_ context.Context, _ string) ([]byte, error) {
+		count := rotations.Add(1)
+		if uncertain.Load() {
+			return nil, errors.New("fixture issuer transport failure")
+		}
+		return []byte(fmt.Sprintf(`{"access_token":"ghu_rotated_%d","refresh_token":"ghr_rotated_%d","access_expires":%d,"refresh_expires":%d,"account_id":"42"}`,
+			count, count, time.Now().Add(time.Hour).Unix(), time.Now().Add(60*time.Hour).Unix())), nil
+	}), coordinatorSender{key: sender, root: root, body: manifestBody, signature: snapshot.Signature}); err != nil {
+		t.Fatal(err)
+	}
+	var processProbe atomic.Pointer[processRefreshProbe]
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if probe := processProbe.Load(); probe != nil {
+			probe.serve(broker, w, r)
+			return
+		}
+		broker.ServeHTTP(w, r)
+	})
 	server.StartTLS()
 	defer server.Close()
 	base, browser := handoffClients(t, server)
@@ -334,6 +375,207 @@ func TestGitHubEnrollmentLifecycleWithFakeIssuer(t *testing.T) {
 			}
 		})
 	}
+	for _, mode := range []string{"valid", "near-expiry", "lost-response", "restart-after-dispatch", "ack-failure", "uncertain"} {
+		t.Run("refresh-"+mode, func(t *testing.T) {
+			id := credentials.ProfileID{Service: "github", Registration: authproto.GitHubRegistration(app), Name: authproto.Random()}
+			defer local.Delete(ctx, id)
+			defer func() {
+				p, err := local.Read(ctx, id)
+				if err != nil {
+					return
+				}
+				for _, journal := range []*credentials.PendingRefresh{p.Pending, p.Acknowledged} {
+					if journal != nil {
+						if err := local.DeleteOperationKey(ctx, journal.Binding(), func(credentials.Profile, error) bool { return true }); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+			}()
+			if _, err := base.ConnectGitHub(ctx, local, id.Name, app, func(ctx context.Context, target string) error {
+				return simulateBrowser(ctx, browser, target, "mock-github")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			p, err := local.Read(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := rotations.Load()
+			uncertain.Store(mode == "uncertain")
+			defer uncertain.Store(false)
+			margin := time.Minute
+			if mode != "valid" {
+				margin = 6 * time.Minute
+			}
+			client := base
+			attemptCtx, cancelAttempt := context.WithCancel(ctx)
+			defer cancelAttempt()
+			if mode == "lost-response" || mode == "ack-failure" || mode == "restart-after-dispatch" {
+				copyClient := *base
+				httpCopy := *base.http
+				httpCopy.Transport = mockGitHubTransport(func(req *http.Request) (*http.Response, error) {
+					if mode == "ack-failure" && req.URL.Path == authbroker.RefreshAckPath {
+						return nil, errors.New("fixture ACK connection failure")
+					}
+					res, err := base.http.Transport.RoundTrip(req)
+					if (mode == "lost-response" || mode == "restart-after-dispatch") && err == nil && req.URL.Path == authbroker.RefreshRotatePath {
+						res.Body.Close()
+						if mode == "restart-after-dispatch" {
+							cancelAttempt()
+						}
+						return nil, errors.New("simulated lost response")
+					}
+					return res, err
+				})
+				copyClient.http = &httpCopy
+				client = &copyClient
+				if err := local.WithProfile(ctx, id, func(edit *credentials.Edit) error {
+					current, err := edit.Current()
+					if err != nil {
+						return err
+					}
+					current.AccessExpires = time.Now().Add(-time.Second)
+					edit.Replace(current)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			coordinator, err := NewRefreshCoordinator(client, local, margin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "near-expiry" {
+				if err := coordinator.prepare(ctx, id, p); err != nil {
+					t.Fatal(err)
+				}
+				prepared, err := local.Read(ctx, id)
+				if err != nil || prepared.Pending == nil || prepared.Pending.Pin.LeaseDigest != "" || rotations.Load() != start {
+					t.Fatal("preparation did not survive without a lease", err)
+				}
+				reopened, err := credentials.OpenLocal()
+				if err != nil {
+					t.Fatal(err)
+				}
+				coordinator, err = NewRefreshCoordinator(base, reopened, margin)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			token, err := coordinator.AccessToken(attemptCtx, id, p.AccountID, p.ConnectionID)
+			if mode == "restart-after-dispatch" {
+				if !errors.Is(err, context.Canceled) || token != "" {
+					t.Fatal("interrupted dispatch unexpectedly returned a token", err)
+				}
+				saved, readErr := local.Read(ctx, id)
+				if readErr != nil || saved.Pending == nil || saved.Pending.Stage != credentials.RefreshDispatched || saved.Generation != 0 {
+					t.Fatal("interrupted dispatch lost its journal", readErr)
+				}
+				reopened, openErr := credentials.OpenLocal()
+				if openErr != nil {
+					t.Fatal(openErr)
+				}
+				restarted, initErr := NewRefreshCoordinator(base, reopened, margin)
+				if initErr != nil {
+					t.Fatal(initErr)
+				}
+				token, err = restarted.AccessToken(ctx, id, p.AccountID, p.ConnectionID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "uncertain" {
+				if !errors.Is(err, ErrRefresh) || token != "" {
+					t.Fatal("uncertain refresh did not fail closed", err)
+				}
+				saved, err := local.Read(ctx, id)
+				if err != nil || saved.Generation != 0 || saved.Pending == nil || saved.Pending.Stage != credentials.RefreshDispatched ||
+					saved.AccessToken != p.AccessToken || rotations.Load() != start+1 {
+					t.Fatal("uncertain refresh lost durable state", err)
+				}
+				reopened, err := credentials.OpenLocal()
+				if err != nil {
+					t.Fatal(err)
+				}
+				restarted, err := NewRefreshCoordinator(base, reopened, margin)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := restarted.AccessToken(ctx, id, p.AccountID, p.ConnectionID); !errors.Is(err, ErrRefresh) || rotations.Load() != start+1 {
+					t.Fatal("uncertain refresh dispatched again", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved, err := local.Read(ctx, id)
+			if err != nil || token != saved.AccessToken {
+				t.Fatal("returned token was not durable", err)
+			}
+			if mode == "valid" {
+				if saved.Generation != 0 || rotations.Load() != start {
+					t.Fatal("valid token initiated refresh")
+				}
+				return
+			}
+			if saved.Generation != 1 || rotations.Load() != start+1 {
+				t.Fatal("rotation or retention state mismatch")
+			}
+			if mode == "ack-failure" {
+				if saved.Pending == nil || saved.Pending.Stage != credentials.RefreshAwaitingAcknowledgment || saved.Acknowledged != nil {
+					t.Fatal("failed ACK lost its committed journal")
+				}
+			} else if saved.Pending != nil || saved.Acknowledged == nil {
+				t.Fatal("ACK did not preserve the recovery key reference")
+			}
+			reopened, err := credentials.OpenLocal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			restarted, err := NewRefreshCoordinator(base, reopened, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := restarted.AccessToken(ctx, id, p.AccountID, p.ConnectionID); err != nil || got != token || rotations.Load() != start+1 {
+				t.Fatal("restart did not reuse committed token", err)
+			}
+			if mode == "near-expiry" {
+				if err := local.WithProfile(ctx, id, func(edit *credentials.Edit) error {
+					row, err := edit.Current()
+					if err != nil {
+						return err
+					}
+					row.AccessExpires = time.Now().Add(-time.Second)
+					edit.Replace(row)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				results := make(chan error, 2)
+				for _, caller := range []*RefreshCoordinator{coordinator, restarted} {
+					go func() { _, err := caller.AccessToken(ctx, id, p.AccountID, p.ConnectionID); results <- err }()
+				}
+				for range 2 {
+					if err := <-results; err != nil {
+						t.Fatal(err)
+					}
+				}
+				latest, err := local.Read(ctx, id)
+				if err != nil || latest.Generation != 2 || rotations.Load() != start+2 || latest.Acknowledged == nil ||
+					latest.Acknowledged.ExpectedGeneration != 1 {
+					t.Fatal("next generation was not coordinated", err)
+				}
+				if exists, err := local.OperationKeyExists(ctx, saved.Acknowledged.Binding()); err != nil || exists {
+					t.Fatal("superseded recovery key was not retired", err)
+				}
+			}
+		})
+	}
+	t.Run("refresh-separate-processes", func(t *testing.T) {
+		verifySeparateRefreshProcesses(t, base, browser, server, local, registryPath, app, &rotations, &processProbe)
+	})
 }
 
 func TestEnrollmentExpiryValidation(t *testing.T) {
