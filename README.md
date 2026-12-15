@@ -184,6 +184,12 @@ quotes. Missing files are ignored, and malformed entries report line
 numbers without printing their contents. Help and version skip `.env`.
 See [local setup](boba-docs/SETUP.md) for the supported syntax.
 
+For an interactive conversation, run
+`boba --config configs/boba.example.yaml tui`. Press Enter to send a prompt,
+Ctrl+J to add a line, and Page Up or Page Down to scroll through responses.
+Use `/help` to see all shortcuts and commands. Conversation history stays in
+memory until you use `/clear` or exit.
+
 The `run` command accepts exactly one nonempty message. Only the assistant's
 text goes to stdout. Logs and errors go to stderr; failures exit nonzero.
 Use `--log-level debug` to include request duration and success/failure logs.

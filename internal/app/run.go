@@ -16,6 +16,7 @@ import (
 type RunService struct {
 	agent        *agent.Agent
 	integrations *integrations.Manager
+	registry     *tools.Registry
 }
 
 // Close releases integrations after the caller finishes all runs.
@@ -35,14 +36,39 @@ func newRunService(provider llm.Provider, model string, logger *slog.Logger, reg
 	if err != nil {
 		return nil, fmt.Errorf("construct tool executor: %w", err)
 	}
-	engine, err := agent.New(provider, registry, executor, model, logger, opts...)
+	engine, err := agent.New(provider, registry, observedExecutor{executor}, model, logger, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("construct run agent: %w", err)
 	}
-	return &RunService{agent: engine}, nil
+	return &RunService{agent: engine, registry: registry}, nil
 }
 
 // Run executes one bounded conversation.
 func (s *RunService) Run(ctx context.Context, message string) (llm.Response, error) {
 	return s.agent.Run(ctx, message)
+}
+
+// Continue returns the completed turn for an interface that owns its history.
+func (s *RunService) Continue(ctx context.Context, history []llm.Message, message string) (llm.Response, []llm.Message, error) {
+	return s.agent.Continue(ctx, history, message)
+}
+
+// ToolDefinitions lists the definitions advertised to the model.
+func (s *RunService) ToolDefinitions() []llm.ToolDefinition { return s.registry.Definitions() }
+
+type toolObserverKey struct{}
+
+// WithToolObserver reports each attempted tool call without its arguments.
+// The observer runs synchronously and should return promptly.
+func WithToolObserver(ctx context.Context, notify func(name string)) context.Context {
+	return context.WithValue(ctx, toolObserverKey{}, notify)
+}
+
+type observedExecutor struct{ *tools.Executor }
+
+func (e observedExecutor) Execute(ctx context.Context, call llm.ToolCall) (string, error) {
+	if notify, ok := ctx.Value(toolObserverKey{}).(func(string)); ok && notify != nil {
+		notify(call.Name)
+	}
+	return e.Executor.Execute(ctx, call)
 }

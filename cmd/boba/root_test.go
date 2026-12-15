@@ -25,6 +25,9 @@ func TestCommands(t *testing.T) {
 		{"run extra message", []string{"run", "one", "two"}, "", true},
 		{"run blank message", []string{"run", " \t"}, "", true},
 		{"run missing configuration", []string{"run", "hello"}, "", true},
+		{"tui help", []string{"tui", "--help"}, "Open an interactive Boba conversation", false},
+		{"tui redirected output", []string{"tui"}, "", true},
+		{"tui extra argument", []string{"tui", "unexpected"}, "", true},
 		{"unknown flag", []string{"--unknown"}, "", true},
 		{"root argument", []string{"unexpected"}, "", true},
 		{"version argument", []string{"version", "unexpected"}, "", true},
@@ -48,7 +51,7 @@ func TestCommands(t *testing.T) {
 }
 
 func TestHelpSkipsConfiguration(t *testing.T) {
-	for _, args := range [][]string{{"--help"}, {"version", "--help"}, {"run", "--help"}, {}} {
+	for _, args := range [][]string{{"--help"}, {"version", "--help"}, {"run", "--help"}, {"tui", "--help"}, {}} {
 		var out bytes.Buffer
 		cmd := newRootCommand(&out, &out, func(string) (string, bool) { t.Fatal("help read environment"); return "", false })
 		cmd.SetArgs(append([]string{"--config", "nonexistent.yaml"}, args...))
