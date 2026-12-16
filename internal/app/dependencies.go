@@ -15,6 +15,7 @@ import (
 	"boba/internal/config"
 	"boba/internal/contextwindow"
 	"boba/internal/credentials"
+	"boba/internal/customtools"
 	"boba/internal/integrations"
 	"boba/internal/integrations/github"
 	"boba/internal/llm"
@@ -34,11 +35,12 @@ type Application struct {
 	logger            *slog.Logger
 	workspace         config.Workspace
 	root              *workspace.Root
-	policy            *permissions.Policy
+	policy            permissions.PolicyEngine
 	selector          agent.ContextSelector
 	githubConfig      config.GitHub
 	githubCredentials github.CredentialProvider
 	githubTransport   http.RoundTripper
+	customStore       customtools.Store
 }
 
 type Option func(*Application)
@@ -107,7 +109,15 @@ func New(cfg config.Config, logOutput io.Writer, options ...Option) (*Applicatio
 		}
 		selector = window
 	}
-	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: policy, selector: selector, githubConfig: cfg.Integrations.GitHub}
+	store, err := customtools.DefaultStore()
+	if err != nil {
+		return nil, err
+	}
+	var effectivePolicy permissions.PolicyEngine = policy
+	if cfg.Permissions == nil {
+		effectivePolicy = customApprovalPolicy{policy}
+	}
+	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: effectivePolicy, selector: selector, githubConfig: cfg.Integrations.GitHub, customStore: store}
 	for _, option := range options {
 		option(a)
 	}
@@ -146,6 +156,36 @@ func (a *Application) BuildRunService(cfg *config.LLM, getenv func(string) strin
 }
 
 func (a *Application) newWorkspaceRunService(provider llm.Provider, model string, approval permissions.ApprovalHandler) (*RunService, error) {
+	registry, err := a.builtinRegistry()
+	if err != nil {
+		return nil, err
+	}
+	manager, err := a.startIntegrations(registry)
+	if err != nil {
+		return nil, err
+	}
+	custom, err := customtools.Open(context.Background(), a.customStore, registry)
+	if err != nil {
+		_ = manager.Close()
+		return nil, err
+	}
+	service, err := newRunService(provider, model, a.logger, registry, tools.Authorization{
+		Policy: a.policy, Approval: approval, Preview: a.previewForRegistry(registry),
+	}, agent.WithContextSelector(a.selector))
+	if err != nil {
+		_ = custom.Close()
+		if closeErr := manager.Close(); closeErr != nil {
+			a.logger.Warn("integration cleanup failed")
+		}
+		return nil, err
+	}
+	service.integrations = manager
+	service.custom = custom
+	service.customStore = a.customStore
+	return service, nil
+}
+
+func (a *Application) builtinRegistry() (*tools.Registry, error) {
 	registry := tools.NewRegistry()
 	builtins := []tools.Tool{calculator.Tool{}}
 	if a.workspace.Filesystem.Enabled {
@@ -163,21 +203,45 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 			return nil, fmt.Errorf("register %s: %w", tool.Name(), err)
 		}
 	}
-	manager, err := a.startIntegrations(registry)
+	return registry, nil
+}
+
+// ManageTools provides the same management operations to CLI and TUI.
+func (a *Application) ManageTools(ctx context.Context, action string, args []string, out io.Writer, prompt func(string) (string, error)) error {
+	registry, err := a.builtinRegistry()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	service, err := newRunService(provider, model, a.logger, registry, tools.Authorization{
-		Policy: a.policy, Approval: approval, Preview: a.previewForRegistry(registry),
-	}, agent.WithContextSelector(a.selector))
-	if err != nil {
-		if closeErr := manager.Close(); closeErr != nil {
-			a.logger.Warn("integration cleanup failed")
+	return customtools.Manage(ctx, a.customStore, registry.Definitions(), action, args, out, prompt)
+}
+
+// CustomToolServers returns the registered server configuration for management views.
+func (a *Application) CustomToolServers() (map[string]customtools.ServerConfig, error) {
+	return a.customStore.Load()
+}
+
+func (s *RunService) CustomToolServers() (map[string]customtools.ServerConfig, error) {
+	return s.customStore.Load()
+}
+
+// ManageTools runs a management command without changing the active tool registry.
+func (s *RunService) ManageTools(ctx context.Context, action string, args []string, out io.Writer, prompt func(string) (string, error)) error {
+	var builtins []llm.ToolDefinition
+	for _, d := range s.registry.Definitions() {
+		if !strings.HasPrefix(d.Name, "custom_") {
+			builtins = append(builtins, d)
 		}
-		return nil, err
 	}
-	service.integrations = manager
-	return service, nil
+	return customtools.Manage(ctx, s.customStore, builtins, action, args, out, prompt)
+}
+
+type customApprovalPolicy struct{ base permissions.PolicyEngine }
+
+func (p customApprovalPolicy) Evaluate(ctx context.Context, req permissions.Request) (permissions.Decision, error) {
+	if strings.HasPrefix(req.Tool, "custom_") && ctx.Err() == nil {
+		return permissions.RequireApproval, nil
+	}
+	return p.base.Evaluate(ctx, req)
 }
 
 func (a *Application) startIntegrations(registry *tools.Registry) (*integrations.Manager, error) {

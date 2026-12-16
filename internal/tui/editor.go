@@ -9,7 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-var slashCommands = []string{"/help", "/model", "/tools", "/status", "/config", "/workspace", "/clear", "/exit"}
+var slashCommands = []string{"/help", "/model", "/tools", "/custom-tool", "/status", "/config", "/workspace", "/clear", "/exit"}
 
 func isSlashCommand(value string) bool {
 	return slices.Contains(slashCommands, strings.ToLower(value))
@@ -17,7 +17,7 @@ func isSlashCommand(value string) bool {
 
 func (m *model) suggestions() []string {
 	query := strings.ToLower(string(m.input))
-	if m.pending != nil || m.browsing || m.hideSuggestions || !strings.HasPrefix(query, "/") || strings.ContainsAny(query, " \n") {
+	if m.customScreen != nil || m.pending != nil || m.browsing || m.hideSuggestions || !strings.HasPrefix(query, "/") || strings.ContainsAny(query, " \n") {
 		return nil
 	}
 	var matches []string

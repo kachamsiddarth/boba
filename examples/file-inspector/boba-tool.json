@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "language": "go",
+  "package": ".",
+  "output": "file-inspector"
+}

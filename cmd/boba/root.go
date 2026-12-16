@@ -32,6 +32,7 @@ func newRootCommand(out, errOut io.Writer, lookup func(string) (string, bool)) *
 	root.AddCommand(newTUICommand(&configPath, &logLevel, lookup))
 	root.AddCommand(newSessionsCommand(&configPath, &logLevel, lookup))
 	root.AddCommand(newIntegrationsCommand(&configPath, &logLevel, lookup))
+	root.AddCommand(newToolsCommand(&configPath, &logLevel, lookup))
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
 		Short: "Print the Boba version",

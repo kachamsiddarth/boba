@@ -285,3 +285,21 @@ project data. Filesystem tools reject paths outside the workspace, skip links
 during traversal, and exclude common sensitive names such as `.env` and `.git`.
 Git queries use isolated configuration and bounded output. Enable them only
 for a trusted checkout and keep sensitive data outside the workspace.
+
+# Custom tools
+
+Boba can run explicitly registered local MCP tool servers. Start with
+`boba tools create` or see the [Go Tool SDK](toolsdk/README.md) and
+[file-inspector example](examples/file-inspector/README.md).
+
+Custom executables run with your OS permissions. Review them before adding
+them. Their calls use Boba's existing permission and approval system.
+
+In the TUI, enter `/custom-tool` to create, build, register, test, inspect,
+list or remove servers. Use arrow keys and Enter to select and Esc to go back.
+Projects in the current directory and projects created during the session
+appear in the picker. Choose the manual path option for other locations.
+After creating a starter, edit its handler in `tools/example.go`. Press O
+on the result screen to open it with the executable named by `VISUAL` or
+`EDITOR`, if configured. Registration changes refresh the active tool registry
+between agent turns. Explicit permission policies still require exact tool rules.

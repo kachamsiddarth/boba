@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"boba/internal/app"
+	"boba/internal/customtools"
 	"boba/internal/llm"
 	"boba/internal/permissions"
 	"boba/internal/tools"
@@ -34,6 +35,11 @@ type Settings struct {
 type Runtime interface {
 	Continue(context.Context, []llm.Message, string) (llm.Response, []llm.Message, error)
 	ToolAvailability() ([]tools.ToolAvailability, error)
+}
+
+// ToolManager is shared with the CLI and remains available without an LLM.
+type ToolManager interface {
+	ManageTools(context.Context, string, []string, io.Writer, func(string) (string, error)) error
 }
 
 // Approval prompts for the trusted preview produced by the tool executor.
@@ -79,11 +85,17 @@ type turnDone struct {
 	err      error
 }
 
+type toolManagementDone struct {
+	output string
+	err    error
+}
+
 type entry struct{ label, text string }
 
 type model struct {
 	ctx             context.Context
 	runtime         Runtime
+	toolManager     ToolManager
 	settings        Settings
 	approval        *Approval
 	worker          sync.WaitGroup
@@ -104,10 +116,15 @@ type model struct {
 	submitted       string
 	scrollDragging  bool
 	scrollGrab      int
+	toolWizard      *customtools.Wizard
+	customScreen    *customToolScreen
+	customSequence  uint64
+	customProjects  []string
 }
 
 func newModel(ctx context.Context, runtime Runtime, settings Settings, approval *Approval, startupErr error) *model {
 	m := &model{ctx: ctx, runtime: runtime, settings: settings, approval: approval, startupErr: startupErr, width: 80, height: 24}
+	m.toolManager, _ = runtime.(ToolManager)
 	m.reflow()
 	if startupErr != nil {
 		m.add("Warning", startupErr.Error())
@@ -115,9 +132,12 @@ func newModel(ctx context.Context, runtime Runtime, settings Settings, approval 
 	return m
 }
 
-func Run(ctx context.Context, in io.Reader, out io.Writer, runtime Runtime, settings Settings, approval *Approval, startupErr error) error {
+func Run(ctx context.Context, in io.Reader, out io.Writer, runtime Runtime, settings Settings, approval *Approval, startupErr error, managers ...ToolManager) error {
 	ctx, cancel := context.WithCancel(ctx)
 	m := newModel(ctx, runtime, settings, approval, startupErr)
+	if len(managers) > 0 {
+		m.toolManager = managers[0]
+	}
 	program := tea.NewProgram(m, tea.WithContext(ctx), tea.WithInput(in), tea.WithOutput(out))
 	_, err := program.Run()
 	interrupted := ctx.Err() != nil
@@ -198,6 +218,21 @@ func (m *model) start(message string) {
 
 func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 	switch event := event.(type) {
+	case customToolResult:
+		return m, m.receiveCustomToolResult(event)
+	case customToolProgress:
+		if m.customScreen != nil && m.customScreen.operation == event.operation {
+			m.customScreen.output = cleanText(m.customScreen.output + event.text)
+		}
+		return m, m.waitEvent()
+	case customEditorDone:
+		if m.customScreen != nil {
+			if event.err != nil {
+				m.customScreen.output += "\nEditor failed to start."
+			} else {
+				m.customScreen.output += "\nEditor closed."
+			}
+		}
 	case tea.WindowSizeMsg:
 		m.scrollDragging = false
 		follow := m.conversation.atBottom()
@@ -255,6 +290,12 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.submitted = ""
 		return m, m.waitEvent()
+	case toolManagementDone:
+		if event.err != nil {
+			m.add("Tools error", event.err.Error())
+		} else {
+			m.add("Tools", event.output)
+		}
 	}
 	return m, nil
 }
@@ -267,12 +308,26 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 		height := m.conversationHeight()
 		m.conversation.adjust(height, wasAtBottom && height != priorHeight)
 	}()
+	if m.customScreen != nil && m.pending == nil {
+		return m.customToolKey(key)
+	}
 	if stroke == "ctrl+c" {
+		if m.toolWizard != nil {
+			m.toolWizard = nil
+			m.add("Tools", "Project creation canceled.")
+			return nil
+		}
 		if m.cancelTurn == nil {
 			return tea.Quit
 		}
 		m.cancelTurn()
 		m.pending, m.activity = nil, "Canceling"
+		return nil
+	}
+	if m.toolWizard != nil && stroke == "esc" {
+		m.toolWizard = nil
+		m.input, m.cursor = nil, 0
+		m.add("Tools", "Project creation canceled.")
 		return nil
 	}
 	if m.pending != nil {
@@ -348,6 +403,21 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 		m.insert("\n")
 		m.conversation.adjust(m.conversationHeight(), wasAtBottom)
 	case "enter":
+		if m.toolWizard != nil {
+			answer := strings.TrimSpace(string(m.input))
+			if answer == "" {
+				return nil
+			}
+			m.input, m.cursor = nil, 0
+			m.toolWizard.Answer(answer)
+			if question := m.toolWizard.Question(); question != "" {
+				m.add("Tools", question)
+				return nil
+			}
+			answers := append([]string(nil), m.toolWizard.Answers...)
+			m.toolWizard = nil
+			return m.manageTools("create", nil, answers)
+		}
 		if m.browsing {
 			m.browsing = false
 			break
@@ -364,7 +434,7 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			return nil
 		}
 		if strings.HasPrefix(message, "/") && !strings.Contains(message, "\n") {
-			if isSlashCommand(message) {
+			if isSlashCommand(message) || strings.HasPrefix(strings.ToLower(message), "/tools ") {
 				m.input, m.cursor = nil, 0
 				m.resetSelection()
 			} else {
@@ -450,13 +520,32 @@ func (m *model) status() string {
 }
 
 func (m *model) slash(command string) tea.Cmd {
+	if strings.HasPrefix(strings.ToLower(command), "/tools ") {
+		args, err := customtools.SplitArguments(command[len("/tools "):])
+		if err != nil || len(args) == 0 {
+			m.add("Tools error", "Invalid command arguments.")
+			return nil
+		}
+		action := strings.ToLower(args[0])
+		if action == "create" && len(args) == 1 {
+			m.toolWizard = &customtools.Wizard{}
+			m.add("Tools", m.toolWizard.Question()+" (Esc cancels)")
+			return nil
+		}
+		return m.manageTools(action, args[1:], nil)
+	}
 	switch strings.ToLower(command) {
+	case "/custom-tool":
+		m.openCustomTools()
 	case "/help":
 		m.add("Help", strings.Join(slashCommands, "  ")+"\nEnter sends · Shift+Enter adds a line (Ctrl+J or Alt+Enter also work)\nMouse wheel or PgUp/PgDn scroll · click or drag the scrollbar · Ctrl+Home/End jump\nType / and use ↑/↓ to select a command · Enter runs it · Esc dismisses\nTab switches focus · Ctrl+L redraws · Ctrl+C cancels or exits")
 	case "/model":
 		m.add("Model", available(m.settings.Model))
 	case "/tools":
 		if m.runtime == nil {
+			if m.toolManager != nil {
+				return m.manageTools("list", nil, nil)
+			}
 			m.add("Tools", "Runtime unavailable. See /status.")
 		} else {
 			statuses, err := m.runtime.ToolAvailability()
@@ -501,4 +590,27 @@ func (m *model) slash(command string) tea.Cmd {
 		m.add("Warning", "Unknown slash command. Use /help for the available commands.")
 	}
 	return nil
+}
+
+func (m *model) manageTools(action string, args, answers []string) tea.Cmd {
+	manager := m.toolManager
+	if manager == nil {
+		m.add("Tools error", "Tool management is unavailable.")
+		return nil
+	}
+	ctx := m.ctx
+	return func() tea.Msg {
+		index := 0
+		prompt := func(string) (string, error) {
+			if index >= len(answers) {
+				return "", errors.New("project wizard incomplete")
+			}
+			value := answers[index]
+			index++
+			return value, nil
+		}
+		var output strings.Builder
+		err := manager.ManageTools(ctx, action, args, &output, prompt)
+		return toolManagementDone{output.String(), err}
+	}
 }

@@ -190,6 +190,10 @@ func (m *model) render() string {
 				frame = append(frame, m.paint(yellow.Render(line), surfaceColor))
 			}
 		}
+	} else if m.customScreen != nil {
+		for _, row := range m.customToolRows() {
+			frame = append(frame, m.paint(row, surfaceColor))
+		}
 	} else {
 		rows := m.conversation.visible()
 		bar := m.conversation.scrollbar()
@@ -230,6 +234,8 @@ func (m *model) render() string {
 		hints = "Y approve · N deny · Esc deny"
 	case approving:
 		hints = "N / Esc deny"
+	case m.customScreen != nil:
+		hints = m.customToolHints()
 	case !m.conversation.atBottom():
 		hints = "↓ More below · Wheel / PgDn scroll · Ctrl+End latest"
 	case m.browsing:

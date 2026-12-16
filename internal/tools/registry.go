@@ -85,6 +85,28 @@ func (r *Registry) RegisterBatch(batch []Tool) error {
 	return nil
 }
 
+// Replace removes owned entries and publishes a replacement batch atomically.
+// Existing tool metadata is retained if validation or collision checks fail.
+func (r *Registry) Replace(owned []string, batch []Tool) error {
+	pending := make(map[string]registered, len(batch))
+	for _, tool := range batch {
+		entry, err := prepareRegistration(tool)
+		if err != nil { return err }
+		if _, exists := pending[entry.definition.Name]; exists { return errors.New("tool name is already registered") }
+		pending[entry.definition.Name] = entry
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	remove := make(map[string]bool, len(owned))
+	for _, name := range owned { remove[name] = true }
+	for name := range pending {
+		if _, exists := r.entries[name]; exists && !remove[name] { return errors.New("tool name is already registered") }
+	}
+	for name := range remove { delete(r.entries, name) }
+	for name, entry := range pending { r.entries[name] = entry }
+	return nil
+}
+
 func prepareRegistration(tool Tool) (registered, error) {
 	if nilTool(tool) {
 		return registered{}, errors.New("tool is required")

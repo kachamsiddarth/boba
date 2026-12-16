@@ -2,10 +2,13 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"boba/internal/agent"
+	"boba/internal/customtools"
 	"boba/internal/integrations"
 	"boba/internal/llm"
 	"boba/internal/permissions"
@@ -14,14 +17,63 @@ import (
 
 // RunService exposes the agent through the application's run entry point.
 type RunService struct {
+	mu           sync.RWMutex
+	closed       bool
 	agent        *agent.Agent
 	integrations *integrations.Manager
+	custom       *customtools.Group
+	customStore  customtools.Store
 	registry     *tools.Registry
 	policy       permissions.PolicyEngine
 }
 
 // Close releases integrations after the caller finishes all runs.
-func (s *RunService) Close() error { return s.integrations.Close() }
+func (s *RunService) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	return errors.Join(s.custom.Close(), s.integrations.Close())
+}
+
+// RefreshCustomTools publishes the current registered servers between runs.
+// A failed start or registration leaves the previous tools available.
+func (s *RunService) RefreshCustomTools(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("run service closed")
+	}
+	var owned []string
+	for _, tool := range s.custom.Tools() {
+		owned = append(owned, tool.Name())
+	}
+	disable := func() {
+		_ = s.registry.Replace(owned, nil)
+		_ = s.custom.Close()
+		s.custom = nil
+	}
+	next, err := customtools.StartGroup(ctx, s.customStore)
+	if err != nil {
+		disable()
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = next.Close()
+		disable()
+		return err
+	}
+	if err := s.registry.Replace(owned, next.Tools()); err != nil {
+		_ = next.Close()
+		disable()
+		return err
+	}
+	previous := s.custom
+	s.custom = next
+	return previous.Close()
+}
 
 // NewRunService wires the agent and executor to an empty tool registry.
 func NewRunService(provider llm.Provider, model string, logger *slog.Logger) (*RunService, error) {
@@ -47,11 +99,21 @@ func newRunService(provider llm.Provider, model string, logger *slog.Logger, reg
 
 // Run executes one bounded conversation.
 func (s *RunService) Run(ctx context.Context, message string) (llm.Response, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return llm.Response{}, errors.New("run service closed")
+	}
 	return s.agent.Run(ctx, message)
 }
 
 // Continue returns the completed turn for an interface that owns its history.
 func (s *RunService) Continue(ctx context.Context, history []llm.Message, message string) (llm.Response, []llm.Message, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return llm.Response{}, nil, errors.New("run service closed")
+	}
 	return s.agent.Continue(ctx, history, message)
 }
 

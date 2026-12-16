@@ -46,10 +46,10 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 				settings.Model, settings.Provider, settings.Timeout = cfg.LLM.Model, cfg.LLM.Provider, cfg.LLM.Timeout
 			}
 			if service == nil {
-				return tui.Run(cmd.Context(), in, out, nil, settings, approval, startupErr)
+				return tui.Run(cmd.Context(), in, out, nil, settings, approval, startupErr, application)
 			}
 			defer service.Close()
-			return tui.Run(cmd.Context(), in, out, service, settings, approval, startupErr)
+			return tui.Run(cmd.Context(), in, out, service, settings, approval, startupErr, application)
 		},
 	}
 }

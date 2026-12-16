@@ -21,6 +21,8 @@ const (
 	MaxResultBytes = 64 << 10
 	// DefaultTimeout is the cooperative deadline per tool call.
 	DefaultTimeout = 10 * time.Second
+	// MaxToolTimeout bounds explicitly configured tool deadlines.
+	MaxToolTimeout = 2 * time.Minute
 )
 
 var (
@@ -104,7 +106,13 @@ func (e *Executor) Execute(ctx context.Context, call llm.ToolCall) (result strin
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	toolCtx, cancel := context.WithTimeout(ctx, e.timeout)
+	timeout := e.timeout
+	if configured, ok := entry.tool.(interface{ ToolTimeout() time.Duration }); ok {
+		if d := configured.ToolTimeout(); d > 0 && d <= MaxToolTimeout {
+			timeout = d
+		}
+	}
+	toolCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	result, err = invoke(toolCtx, entry.tool, json.RawMessage(snapshot))
 	switch {
@@ -114,6 +122,8 @@ func (e *Executor) Execute(ctx context.Context, call llm.ToolCall) (result strin
 		return "", ErrInfrastructure
 	case toolCtx.Err() != nil:
 		return "", ErrToolTimeout
+	case errors.Is(err, ErrResultTooLarge):
+		return "", ErrResultTooLarge
 	case err != nil:
 		return "", ErrToolFailed
 	case len(result) > MaxResultBytes:
