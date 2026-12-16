@@ -9,7 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-var slashCommands = []string{"/help", "/model", "/tools", "/custom-tool", "/github", "/status", "/config", "/workspace", "/clear", "/exit"}
+var slashCommands = []string{"/help", "/model", "/tools", "/custom-tool", "/github", "/status", "/config", "/workspace", "/export", "/clear", "/exit"}
 
 func isSlashCommand(value string) bool {
 	return slices.Contains(slashCommands, strings.ToLower(value))

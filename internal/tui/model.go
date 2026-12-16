@@ -31,6 +31,8 @@ type Settings struct {
 	Model, Provider, Workspace, Timeout, LogLevel string
 	ContextEnabled                                bool
 	OpenBrowser                                   func(context.Context, string) error
+	// ExportProviderCredential is only used to redact the configured provider key.
+	ExportProviderCredential string
 }
 
 type Runtime interface {
@@ -124,6 +126,7 @@ type model struct {
 	githubCancel    context.CancelFunc
 	githubRepo      string
 	githubPages     githubPages
+	exporting       bool
 }
 
 func newModel(ctx context.Context, runtime Runtime, settings Settings, approval *Approval, startupErr error) *model {
@@ -222,6 +225,9 @@ func (m *model) start(message string) {
 
 func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 	switch event := event.(type) {
+	case exportDone:
+		m.finishExport(event)
+		return m, m.waitEvent()
 	case githubProgress:
 		m.add("GitHub", event.text)
 		return m, m.waitEvent()
@@ -600,6 +606,8 @@ func (m *model) slash(command string) tea.Cmd {
 			available(m.settings.Provider), available(m.settings.Model), available(m.settings.Timeout), available(m.settings.LogLevel), m.settings.ContextEnabled))
 	case "/workspace":
 		m.add("Workspace", available(m.settings.Workspace))
+	case "/export":
+		m.exportConversation()
 	case "/clear":
 		if m.cancelTurn != nil {
 			m.add("Warning", "Cancel or finish the active turn before clearing.")

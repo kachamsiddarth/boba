@@ -206,6 +206,13 @@ fraction and a labeled 18-place approximation.
 
 ## Sessions
 
+In the TUI, type `/export` to save the current conversation's completed turns
+to `<workspace>/.boba/exports/`. The TXT file includes prompts, responses,
+tool calls, and tool results, including messages outside the viewport. Exports
+redact the configured provider key and recognize common credential formats.
+Review the file before sharing it. Boba can only export the history retained
+in the current TUI, and a failed or interrupted turn has no completed record.
+
 Ordinary `run` commands are ephemeral. Create and resume a named session
 explicitly. From PowerShell:
 
