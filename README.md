@@ -226,17 +226,16 @@ secrets. Deleting a session removes its records and does not guarantee
 secure erasure. Oversized history produces an error. Start another session
 to continue without modifying the saved history.
 
-## GitHub on Windows
+## GitHub
 
-Boba includes the public Client ID of the project GitHub App. Once a release
-has a default authentication service URL, `boba integrations github connect`
-starts browser sign-in without YAML. Until that service is deployed, new
-connections need the trusted development broker URL via `--broker`.
+Open `boba tui` and type `/github connect`. Enter the displayed code on
+GitHub, authorize the App, and install it on the repositories you want to
+use. Boba includes the public Client ID. The default connection uses GitHub
+Device Flow and needs only outbound HTTPS to GitHub.
 
-`boba integrations github status` checks the default saved profile without a
-broker. When running with the stock permission policy, the three GitHub read
-tools require interactive approval. An explicit `permissions` section controls
-its own tool decisions. [GitHub setup](boba-docs/SETUP.md#connect-a-github-app-account-on-windows)
+Use `/github repos` to browse accessible repositories. The stock permission
+policy asks for approval when the model calls a GitHub tool.
+[GitHub integration guide](docs/GITHUB_INTEGRATION.md)
 
 ```powershell
 boba --config configs/boba.yaml run "List my accessible GitHub repositories"

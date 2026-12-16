@@ -21,6 +21,8 @@ type RunService struct {
 	closed       bool
 	agent        *agent.Agent
 	integrations *integrations.Manager
+	application  *Application
+	githubTools  []string
 	custom       *customtools.Group
 	customStore  customtools.Store
 	registry     *tools.Registry

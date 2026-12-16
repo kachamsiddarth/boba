@@ -132,6 +132,8 @@ func (s localToken) Token(ctx context.Context) (string, error) {
 // CredentialDiagnostic never includes vault-supplied error text or metadata.
 func CredentialDiagnostic(err error) string {
 	switch {
+	case errors.Is(err, errDeviceVault):
+		return errDeviceVault.Error()
 	case errors.Is(err, errClientID):
 		return errClientID.Error()
 	case errors.Is(err, credentials.ErrUnsupported):

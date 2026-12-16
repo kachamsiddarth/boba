@@ -84,14 +84,25 @@ func (c *client) get(ctx context.Context, path, state string, page int, result a
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
+	if errors.Is(err, errReconnect) {
+		return false, errors.Join(ErrCredentials, errReconnect)
+	}
 	if err != nil || len(token) > 4096 || !bearerPattern.MatchString(token) {
 		return false, ErrCredentials
 	}
-	query := url.Values{"page": {strconv.Itoa(page)}, "per_page": {strconv.Itoa(pageSize)}}
+	query := url.Values{}
+	if page > 0 {
+		query.Set("page", strconv.Itoa(page))
+		query.Set("per_page", strconv.Itoa(pageSize))
+	}
 	if state != "" {
 		query.Set("state", state)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiOrigin+path+"?"+query.Encode(), nil)
+	target := apiOrigin + path
+	if len(query) > 0 {
+		target += "?" + query.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return false, errTransport
 	}
@@ -113,6 +124,9 @@ func (c *client) get(ctx context.Context, path, state string, page int, result a
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized:
+		if _, ok := c.source.(deviceSource); ok {
+			return false, errors.Join(ErrCredentials, errReconnect)
+		}
 		return false, ErrCredentials
 	case http.StatusTooManyRequests:
 		return false, errRateLimit

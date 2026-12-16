@@ -30,6 +30,7 @@ const (
 type Settings struct {
 	Model, Provider, Workspace, Timeout, LogLevel string
 	ContextEnabled                                bool
+	OpenBrowser                                   func(context.Context, string) error
 }
 
 type Runtime interface {
@@ -120,6 +121,9 @@ type model struct {
 	customScreen    *customToolScreen
 	customSequence  uint64
 	customProjects  []string
+	githubCancel    context.CancelFunc
+	githubRepo      string
+	githubPages     githubPages
 }
 
 func newModel(ctx context.Context, runtime Runtime, settings Settings, approval *Approval, startupErr error) *model {
@@ -218,6 +222,12 @@ func (m *model) start(message string) {
 
 func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 	switch event := event.(type) {
+	case githubProgress:
+		m.add("GitHub", event.text)
+		return m, m.waitEvent()
+	case githubDone:
+		m.finishGitHub(event)
+		return m, m.waitEvent()
 	case customToolResult:
 		return m, m.receiveCustomToolResult(event)
 	case customToolProgress:
@@ -312,6 +322,10 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 		return m.customToolKey(key)
 	}
 	if stroke == "ctrl+c" {
+		if m.githubCancel != nil {
+			m.githubCancel()
+			return nil
+		}
 		if m.toolWizard != nil {
 			m.toolWizard = nil
 			m.add("Tools", "Project creation canceled.")
@@ -375,6 +389,10 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			m.browsing = !m.browsing
 		}
 	case "esc":
+		if m.githubCancel != nil {
+			m.githubCancel()
+			return nil
+		}
 		m.hideSuggestions = true
 		m.browsing = false
 		m.resetSelection()
@@ -434,7 +452,7 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			return nil
 		}
 		if strings.HasPrefix(message, "/") && !strings.Contains(message, "\n") {
-			if isSlashCommand(message) || strings.HasPrefix(strings.ToLower(message), "/tools ") {
+			if isSlashCommand(message) || strings.HasPrefix(strings.ToLower(message), "/tools ") || strings.HasPrefix(strings.ToLower(message), "/github ") {
 				m.input, m.cursor = nil, 0
 				m.resetSelection()
 			} else {
@@ -443,6 +461,8 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			return m.slash(message)
 		}
 		switch {
+		case m.githubCancel != nil:
+			m.add("GitHub", "Wait for GitHub or press Esc to cancel.")
 		case m.cancelTurn != nil:
 			m.add("Warning", "Wait for the current turn or press Ctrl+C to cancel it.")
 		case m.runtime == nil:
@@ -520,6 +540,9 @@ func (m *model) status() string {
 }
 
 func (m *model) slash(command string) tea.Cmd {
+	if fields := strings.Fields(command); len(fields) > 0 && strings.EqualFold(fields[0], "/github") {
+		return m.runGitHub(fields[1:])
+	}
 	if strings.HasPrefix(strings.ToLower(command), "/tools ") {
 		args, err := customtools.SplitArguments(command[len("/tools "):])
 		if err != nil || len(args) == 0 {

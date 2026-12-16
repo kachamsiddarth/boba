@@ -31,7 +31,7 @@ func newIntegrationsCommand(configPath, logLevel *string, lookup func(string) (s
 	github.AddCommand(githubConnectCommand(load, connectGitHub))
 	github.AddCommand(githubProfileCommands(load, func(clientID string) (*githubintegration.LocalCredentials, error) {
 		return githubintegration.NewLocalCredentials(clientID, nil)
-	})...)
+	}, true)...)
 	parent.AddCommand(github)
 	return parent
 }
@@ -63,7 +63,7 @@ func githubConnectCommand(load func() (config.GitHub, error), authorize func(*co
 	var origin string
 	var fake bool
 	connect := githubProfileFlag(&cobra.Command{
-		Use: "connect", Short: "Connect a GitHub account through the broker", Args: cobra.NoArgs,
+		Use: "connect", Short: "Connect a GitHub account using Device Flow", Args: cobra.NoArgs,
 	}, func(cmd *cobra.Command, profile string) error {
 		var cfg config.GitHub
 		broker := origin
@@ -77,9 +77,10 @@ func githubConnectCommand(load func() (config.GitHub, error), authorize func(*co
 			if err != nil {
 				return err
 			}
-			broker, err = cfg.ConnectBroker(origin)
-			if err != nil {
-				return err
+			for _, flag := range []string{"dev-protocol-key", "dev-manifest-root", "dev-root-epoch", "dev-root-not-before", "replace"} {
+				if broker == "" && cmd.Flags().Changed(flag) {
+					return errors.New("legacy broker flags require --broker")
+				}
 			}
 		}
 		cfg.CredentialProfile = selectedGitHubProfile(cfg, profile)
@@ -96,6 +97,30 @@ func githubConnectCommand(load func() (config.GitHub, error), authorize func(*co
 }
 
 func connectGitHub(cmd *cobra.Command, cfg config.GitHub, broker string, fake bool) error {
+	if broker == "" {
+		if !cfg.Enabled {
+			return errors.New("GitHub integration is disabled in configuration")
+		}
+		consent := approvalForTerminal(cmd.InOrStdin(), cmd.ErrOrStderr())
+		defer consent.Close()
+		outcome, err := consent.confirm(cmd.Context(), "Start GitHub authorization and open the browser? [y/N]: ")
+		if err != nil {
+			return err
+		}
+		if outcome != permissions.Approved {
+			return errors.New("GitHub authorization requires explicit interactive consent")
+		}
+		profiles := githubintegration.NewDeviceProfiles(cfg.EffectiveClientID(), nil)
+		login, err := profiles.Connect(cmd.Context(), cfg.ProfileName(), false, func(uri, code string) {
+			fmt.Fprintf(cmd.OutOrStdout(), "Open %s and enter code %s. Press Ctrl+C to cancel.\n", uri, code)
+			_ = openBrowser(cmd.Context(), uri)
+		})
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "Connected as %s. Install the GitHub App on the repositories you want to access.\n", login)
+		return err
+	}
 	client, err := authflow.NewClient(broker, nil)
 	if err != nil {
 		return err
@@ -175,7 +200,9 @@ func connectGitHub(cmd *cobra.Command, cfg config.GitHub, broker string, fake bo
 	return err
 }
 
-func githubProfileCommands(load func() (config.GitHub, error), open func(string) (*githubintegration.LocalCredentials, error)) []*cobra.Command {
+func githubProfileCommands(load func() (config.GitHub, error), open func(string) (*githubintegration.LocalCredentials, error), deviceDefault ...bool) []*cobra.Command {
+	var legacyStatus, legacyDisconnect bool
+	useDevice := len(deviceDefault) > 0 && deviceDefault[0]
 	status := githubProfileFlag(&cobra.Command{
 		Use: "status", Short: "Show the saved GitHub connection", Args: cobra.NoArgs,
 	}, func(cmd *cobra.Command, profile string) error {
@@ -184,6 +211,19 @@ func githubProfileCommands(load func() (config.GitHub, error), open func(string)
 			return err
 		}
 		name := selectedGitHubProfile(cfg, profile)
+		if useDevice && !legacyStatus {
+			info, err := githubintegration.NewDeviceProfiles(cfg.EffectiveClientID(), nil).Status(cmd.Context(), name)
+			if errors.Is(err, credentials.ErrNotFound) {
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "GitHub status: disconnected\nCredential profile: %s\n", name)
+				return err
+			}
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "GitHub status: connected\nCredential profile: %s\nAccount: %s (ID %s)\nAccess token expires: %s\nRefresh token expires: %s\nRefresh available: %t\n",
+				name, info.Login, info.AccountID, info.AccessUntil.Format(time.RFC3339), info.RefreshUntil.Format(time.RFC3339), info.RefreshAvailable)
+			return err
+		}
 		local, err := open(cfg.EffectiveClientID())
 		var info githubintegration.ProfileStatus
 		if err == nil {
@@ -218,10 +258,6 @@ func githubProfileCommands(load func() (config.GitHub, error), open func(string)
 			return err
 		}
 		name := selectedGitHubProfile(cfg, profile)
-		local, err := open(cfg.EffectiveClientID())
-		if err != nil {
-			return errors.New(githubintegration.CredentialDiagnostic(err))
-		}
 		if !yes {
 			consent := approvalForTerminal(cmd.InOrStdin(), cmd.ErrOrStderr())
 			defer consent.Close()
@@ -233,6 +269,17 @@ func githubProfileCommands(load func() (config.GitHub, error), open func(string)
 				return errors.New("disconnect requires interactive confirmation or --yes")
 			}
 		}
+		if useDevice && !legacyDisconnect {
+			if err := githubintegration.NewDeviceProfiles(cfg.EffectiveClientID(), nil).Disconnect(cmd.Context(), name); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "GitHub credential profile %q is disconnected locally. Revoke authorization or uninstall the app in GitHub settings if needed.\n", name)
+			return err
+		}
+		local, err := open(cfg.EffectiveClientID())
+		if err != nil {
+			return errors.New(githubintegration.CredentialDiagnostic(err))
+		}
 		if err := local.Disconnect(cmd.Context(), name); err != nil {
 			if cmd.Context().Err() != nil {
 				return cmd.Context().Err()
@@ -243,5 +290,9 @@ func githubProfileCommands(load func() (config.GitHub, error), open func(string)
 		return err
 	})
 	disconnect.Flags().BoolVar(&yes, "yes", false, "Confirm local credential removal without prompting")
+	if useDevice {
+		status.Flags().BoolVar(&legacyStatus, "legacy-broker", false, "Inspect credentials created using the legacy broker")
+		disconnect.Flags().BoolVar(&legacyDisconnect, "legacy-broker", false, "Remove credentials created using the legacy broker")
+	}
 	return []*cobra.Command{status, disconnect}
 }

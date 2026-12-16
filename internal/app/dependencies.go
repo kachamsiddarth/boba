@@ -11,10 +11,8 @@ import (
 	"time"
 
 	"boba/internal/agent"
-	"boba/internal/authflow"
 	"boba/internal/config"
 	"boba/internal/contextwindow"
-	"boba/internal/credentials"
 	"boba/internal/customtools"
 	"boba/internal/integrations"
 	"boba/internal/integrations/github"
@@ -38,6 +36,7 @@ type Application struct {
 	policy            permissions.PolicyEngine
 	selector          agent.ContextSelector
 	githubConfig      config.GitHub
+	githubDevice      *github.DeviceProfiles
 	githubCredentials github.CredentialProvider
 	githubTransport   http.RoundTripper
 	customStore       customtools.Store
@@ -121,6 +120,7 @@ func New(cfg config.Config, logOutput io.Writer, options ...Option) (*Applicatio
 	for _, option := range options {
 		option(a)
 	}
+	a.githubDevice = github.NewDeviceProfiles(a.githubConfig.EffectiveClientID(), a.githubTransport)
 	return a, nil
 }
 
@@ -180,6 +180,8 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 		return nil, err
 	}
 	service.integrations = manager
+	service.application = a
+	service.githubTools = integrationToolNames(registry)
 	service.custom = custom
 	service.customStore = a.customStore
 	return service, nil
@@ -252,20 +254,7 @@ func (a *Application) startIntegrations(registry *tools.Registry) (*integrations
 	profile := cfg.ProfileName()
 	provider := a.githubCredentials
 	if provider == nil {
-		store, err := credentials.OpenLocal()
-		if err != nil {
-			a.logger.Warn("GitHub tools unavailable", "profile", profile, "reason", github.CredentialDiagnostic(err))
-			return nil, nil
-		}
-		local, err := github.NewLocalCredentials(cfg.EffectiveClientID(), store)
-		if err != nil {
-			a.logger.Warn("GitHub tools unavailable", "profile", profile, "reason", github.CredentialDiagnostic(err))
-			return nil, nil
-		}
-		if coordinator, err := authflow.NewProjectRefreshCoordinator(cfg.EffectiveClientID(), store); err == nil {
-			local = local.WithRefresh(coordinator)
-		}
-		provider = local
+		provider = a.githubDevice
 	}
 	source, err := provider.Source(profile)
 	if err != nil || source == nil {
