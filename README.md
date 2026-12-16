@@ -288,6 +288,10 @@ for a trusted checkout and keep sensitive data outside the workspace.
 
 # Custom tools
 
+Boba supports local custom tools through its Go SDK and MCP host. Follow the
+[beginner's custom tools guide](docs/CUSTOM_TOOLS.md) to create, build,
+register, and use your first tool.
+
 Boba can run explicitly registered local MCP tool servers. Start with
 `boba tools create` or see the [Go Tool SDK](toolsdk/README.md) and
 [file-inspector example](examples/file-inspector/README.md).
