@@ -66,11 +66,12 @@ func (w Workspace) ResolveRoot() (string, error) {
 
 // LLM stores a credential reference, never the credential itself.
 type LLM struct {
-	Provider  string `yaml:"provider"`
-	BaseURL   string `yaml:"base_url"`
-	Model     string `yaml:"model"`
-	APIKeyEnv string `yaml:"api_key_env"`
-	Timeout   string `yaml:"timeout"`
+	Provider            string `yaml:"provider"`
+	BaseURL             string `yaml:"base_url"`
+	Model               string `yaml:"model"`
+	APIKeyEnv           string `yaml:"api_key_env"`
+	Timeout             string `yaml:"timeout"`
+	ContextWindowTokens int    `yaml:"context_window_tokens,omitempty"`
 }
 
 func (c *LLM) Validate() error {
@@ -86,6 +87,9 @@ func (c *LLM) Validate() error {
 	}
 	if strings.TrimSpace(c.Model) == "" {
 		return fmt.Errorf("llm.model is required")
+	}
+	if c.ContextWindowTokens < 0 {
+		return errors.New("llm.context_window_tokens must be positive or zero for unknown")
 	}
 	if !validEnvName(c.APIKeyEnv) {
 		return fmt.Errorf("llm.api_key_env must be an environment-variable name, such as BOBA_API_KEY")

@@ -26,6 +26,17 @@ func (m *model) mouse(event tea.MouseMsg) {
 		return
 	}
 	position := event.Mouse()
+	if m.contextPanel.open {
+		if _, wheel := event.(tea.MouseWheelMsg); wheel {
+			switch position.Button {
+			case tea.MouseWheelUp:
+				m.scrollContext(-3)
+			case tea.MouseWheelDown:
+				m.scrollContext(3)
+			}
+		}
+		return
+	}
 	row := position.Y - m.headerHeight()
 	inConversation := row >= 0 && row < m.conversation.height && position.X >= 0 && position.X < m.width
 	bar := m.conversation.scrollbar()

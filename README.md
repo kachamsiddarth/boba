@@ -115,6 +115,16 @@ from the YAML file's directory.
 
 ### Context window
 
+Open `/context` in the TUI to see the most recent model request's prompt
+usage. The dashboard separates provider-reported totals from estimated
+category counts and updates during a turn. Use Esc to close, R to refresh
+the view, H for help, and the arrow keys or mouse wheel to scroll.
+
+To show utilization and remaining capacity, set
+`llm.context_window_tokens` to the context limit for your selected
+model and provider. Otherwise, the limit is shown as **Unknown**.
+This value is for display and is separate from the request budget below.
+
 Optionally set an estimated token budget for requests:
 
 ```yaml

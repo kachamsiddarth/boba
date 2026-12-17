@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"boba/internal/app"
+	"boba/internal/contextusage"
 	"boba/internal/customtools"
 	"boba/internal/llm"
 	"boba/internal/permissions"
@@ -28,9 +29,10 @@ const (
 )
 
 type Settings struct {
-	Model, Provider, Workspace, Timeout, LogLevel string
-	ContextEnabled                                bool
-	OpenBrowser                                   func(context.Context, string) error
+	Model, Provider, Workspace, Timeout, LogLevel      string
+	ContextEnabled                                     bool
+	ContextWindowTokens, ContextBudget, ContextReserve int
+	OpenBrowser                                        func(context.Context, string) error
 	// ExportProviderCredential is only used to redact the configured provider key.
 	ExportProviderCredential string
 }
@@ -127,10 +129,13 @@ type model struct {
 	githubRepo      string
 	githubPages     githubPages
 	exporting       bool
+	contextPanel    contextPanel
+	contextFeed     contextFeed
 }
 
 func newModel(ctx context.Context, runtime Runtime, settings Settings, approval *Approval, startupErr error) *model {
 	m := &model{ctx: ctx, runtime: runtime, settings: settings, approval: approval, startupErr: startupErr, width: 80, height: 24}
+	m.contextFeed.changed = make(chan struct{}, 1)
 	m.toolManager, _ = runtime.(ToolManager)
 	m.reflow()
 	if startupErr != nil {
@@ -167,7 +172,7 @@ func (m *model) waitEvent() tea.Cmd {
 	}
 }
 
-func (m *model) Init() tea.Cmd { return m.waitEvent() }
+func (m *model) Init() tea.Cmd { return tea.Batch(m.waitEvent(), m.waitContext()) }
 
 func (m *model) add(label, value string) {
 	value = cleanText(value)
@@ -209,7 +214,8 @@ func (m *model) start(message string) {
 	history := m.history
 	m.worker.Go(func() {
 		defer cancel()
-		ctx := app.WithToolObserver(ctx, func(name string) {
+		ctx := contextusage.WithObserver(ctx, m.contextFeed.record)
+		ctx = app.WithToolObserver(ctx, func(name string) {
 			select {
 			case m.approval.events <- toolStarted(name):
 			case <-ctx.Done():
@@ -225,6 +231,9 @@ func (m *model) start(message string) {
 
 func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 	switch event := event.(type) {
+	case contextChanged:
+		m.refreshContext()
+		return m, m.waitContext()
 	case exportDone:
 		m.finishExport(event)
 		return m, m.waitEvent()
@@ -259,12 +268,15 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.conversation.adjust(m.conversationHeight(), follow)
 		}
+		if m.contextPanel.open {
+			m.scrollContext(0)
+		}
 	case tea.MouseMsg:
 		m.mouse(event)
 	case tea.KeyPressMsg:
 		return m, m.key(event)
 	case tea.PasteMsg:
-		if m.pending == nil {
+		if m.pending == nil && !m.contextPanel.open {
 			follow := m.conversation.atBottom()
 			m.browsing = false
 			m.insert(event.Content)
@@ -369,6 +381,10 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			m.pending = nil
 			m.activity = "Waiting for tool result"
 		}
+		return nil
+	}
+	if m.contextPanel.open {
+		m.contextKey(key)
 		return nil
 	}
 	switch stroke {
@@ -604,6 +620,9 @@ func (m *model) slash(command string) tea.Cmd {
 	case "/config":
 		m.add("Config", fmt.Sprintf("Provider: %s\nModel: %s\nRequest timeout: %s\nLogging level: %s\nContext window enabled: %t",
 			available(m.settings.Provider), available(m.settings.Model), available(m.settings.Timeout), available(m.settings.LogLevel), m.settings.ContextEnabled))
+	case "/context":
+		m.contextPanel.open, m.contextPanel.help, m.contextPanel.offset = true, false, 0
+		m.refreshContext()
 	case "/workspace":
 		m.add("Workspace", available(m.settings.Workspace))
 	case "/export":
@@ -613,6 +632,8 @@ func (m *model) slash(command string) tea.Cmd {
 			m.add("Warning", "Cancel or finish the active turn before clearing.")
 		} else {
 			m.history, m.entries, m.turns = nil, nil, 0
+			m.contextPanel = contextPanel{}
+			m.contextFeed.clear()
 			m.reflow()
 		}
 	case "/exit":

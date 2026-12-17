@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"boba/internal/agent"
+	"boba/internal/contextusage"
 	"boba/internal/customtools"
 	"boba/internal/integrations"
 	"boba/internal/llm"
@@ -92,6 +93,9 @@ func newRunService(provider llm.Provider, model string, logger *slog.Logger, reg
 		return nil, fmt.Errorf("construct tool executor: %w", err)
 	}
 	definitions := policyDefinitions{registry: registry, policy: authorization.Policy}
+	if provider != nil {
+		provider = contextusage.Observe(provider)
+	}
 	engine, err := agent.New(provider, definitions, observedExecutor{executor}, model, logger, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("construct run agent: %w", err)

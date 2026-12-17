@@ -44,7 +44,12 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 			settings := tui.Settings{Workspace: workspace, LogLevel: cfg.Logging.Level, ContextEnabled: cfg.Context != nil, OpenBrowser: openBrowser}
 			if cfg.LLM != nil {
 				settings.Model, settings.Provider, settings.Timeout = cfg.LLM.Model, cfg.LLM.Provider, cfg.LLM.Timeout
+				settings.ContextWindowTokens = cfg.LLM.ContextWindowTokens
 				settings.ExportProviderCredential = getenv(cfg.LLM.APIKeyEnv)
+			}
+			if cfg.Context != nil {
+				settings.ContextBudget = cfg.Context.TokenBudget
+				settings.ContextReserve = cfg.Context.ResponseTokenReserve
 			}
 			if service == nil {
 				return tui.Run(cmd.Context(), in, out, nil, settings, approval, startupErr, application)

@@ -174,6 +174,9 @@ func (m *model) render() string {
 	if m.height < 5 || m.width < 12 {
 		return ansi.Truncate("Resize terminal", max(0, m.width), "")
 	}
+	if m.contextPanel.open && (m.pending == nil || m.pending.ctx.Err() != nil) {
+		return m.renderContext()
+	}
 	var frame []string
 	for i, row := range m.header() {
 		if m.fullHeader() && i == 5 {

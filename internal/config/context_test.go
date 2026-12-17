@@ -6,6 +6,26 @@ import (
 	"testing"
 )
 
+func TestModelContextCapacityConfig(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		want    int
+		invalid bool
+	}{
+		{"", 0, false}, {"  context_window_tokens: 32768\n", 32768, false}, {"  context_window_tokens: -1\n", 0, true},
+	} {
+		path := filepath.Join(t.TempDir(), "boba.yaml")
+		input := "llm:\n  provider: openai-compatible\n  base_url: https://example.com/v1\n  model: test\n  api_key_env: TEST_KEY\n" + tc.value
+		if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path, nil, "")
+		if (err != nil) != tc.invalid || err == nil && cfg.LLM.ContextWindowTokens != tc.want {
+			t.Fatalf("capacity %q: %v", tc.value, err)
+		}
+	}
+}
+
 func TestContextConfig(t *testing.T) {
 	for _, tc := range []struct {
 		name, yaml     string
