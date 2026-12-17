@@ -38,7 +38,11 @@ func (s *RunService) Close() error {
 		return nil
 	}
 	s.closed = true
-	return errors.Join(s.custom.Close(), s.integrations.Close())
+	var sidecarErr error
+	if s.application != nil && s.application.radarSidecar != nil {
+		sidecarErr = s.application.radarSidecar.Shutdown(context.Background())
+	}
+	return errors.Join(sidecarErr, s.custom.Close(), s.integrations.Close())
 }
 
 // RefreshCustomTools publishes the current registered servers between runs.
