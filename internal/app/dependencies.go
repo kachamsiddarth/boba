@@ -19,6 +19,7 @@ import (
 	"boba/internal/llm"
 	"boba/internal/llm/adapters/openai_compatible"
 	"boba/internal/permissions"
+	"boba/internal/radar/sidecar"
 	"boba/internal/tools"
 	"boba/internal/tools/calculator"
 	"boba/internal/tools/filesystem"
@@ -40,9 +41,19 @@ type Application struct {
 	githubCredentials github.CredentialProvider
 	githubTransport   http.RoundTripper
 	customStore       customtools.Store
+	radarSidecar      *sidecar.Manager
 }
 
 type Option func(*Application)
+
+// WithRadarSidecar attaches an opt-in diagnostic sidecar. It is started on
+// demand and owned by the workspace run service once constructed.
+func WithRadarSidecar(manager *sidecar.Manager) Option {
+	return func(a *Application) { a.radarSidecar = manager }
+}
+
+// RadarSidecar returns the optional Phase 1 diagnostics dependency.
+func (a *Application) RadarSidecar() *sidecar.Manager { return a.radarSidecar }
 
 // WithGitHubCredentials supplies a local profile resolver and an optional
 // trusted HTTP transport dedicated to GitHub.
