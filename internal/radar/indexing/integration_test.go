@@ -1,0 +1,118 @@
+package indexing
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"boba/internal/radar/sidecar"
+)
+
+func TestIndexWithLocalProviders(t *testing.T) {
+	for _, tc := range []struct {
+		provider, assets string
+		enabled          bool
+	}{
+		{sidecar.ProviderOllama, "", os.Getenv("BOBA_TEST_RADAR_OLLAMA") == "1"},
+		{sidecar.ProviderTransformers, os.Getenv("BOBA_RADAR_MODEL_DIR"), os.Getenv("BOBA_RADAR_MODEL_DIR") != ""},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			if !tc.enabled {
+				t.Skip("enable local Ollama or provide the verified local ONNX directory")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+			defer cancel()
+			root := t.TempDir()
+			writeFixture(t, root, ".git/HEAD", "ref: refs/heads/main\n")
+			writeFixture(t, root, "src/demo.go", "package demo\n\nfunc Bicycle() {}\n\nfunc Chain() {}\n")
+			const ocean = "# Ocean\nA whale swims in the sea.\n\n## Depth\nWhales dive.\n"
+			writeFixture(t, root, "docs/ocean.md", ocean)
+			command, err := sidecar.Development("", filepath.Join("..", "..", "..", "radar-sidecar", "dist", "index.js"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			command, err = command.WithKnowledge(sidecar.KnowledgeConfig{Provider: tc.provider, ModelDir: tc.assets, DataDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := func() (*sidecar.Manager, *sidecar.Knowledge, *Service, Repository) {
+				manager, err := sidecar.New(sidecar.Config{Command: command, RequestTimeout: 55 * time.Second})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = manager.Shutdown(context.Background()) })
+				knowledge, err := manager.Knowledge()
+				if err != nil {
+					t.Fatal(err)
+				}
+				index, err := New([]string{root}, knowledge)
+				if err != nil {
+					t.Fatal(err)
+				}
+				repo := approveAll(t, index, 1)[0]
+				return manager, knowledge, index, repo
+			}
+			manager, knowledge, index, repo := start()
+			if progress, err := index.Run(ctx, nil); err != nil || progress.FilesIndexed != 2 {
+				t.Fatalf("initial index %+v %v", progress, err)
+			}
+			fileID := sum([]byte("src/demo.go"))
+			spans, err := knowledge.IndexSpans(ctx, repo.ID, fileID)
+			if err != nil || len(spans) != 3 || spans[1].StartLine != 3 || spans[2].StartLine != 5 ||
+				spans[1].SourcePath != "src/demo.go" || spans[1].Language != "go" || spans[1].RepositoryID != repo.ID {
+				t.Fatalf("Go provenance %+v %v", spans, err)
+			}
+			if err := manager.Shutdown(ctx); err != nil {
+				t.Fatal(err)
+			}
+			_, knowledge, index, repo = start()
+			if progress, err := index.Run(ctx, nil); err != nil || progress.Unchanged != 2 || progress.FilesIndexed != 0 {
+				t.Fatalf("restart index %+v %v", progress, err)
+			}
+			if matches, err := knowledge.Search(ctx, repo.ID, "a whale swims in the ocean", 1, sidecar.Filter{}); err != nil || len(matches) != 1 ||
+				matches[0].Chunk.SourcePath != "docs/ocean.md" {
+				t.Fatalf("persistent vector search %v %v", matches, err)
+			}
+			if err := os.Remove(filepath.Join(root, "docs", "ocean.md")); err != nil {
+				t.Fatal(err)
+			}
+			handle, err := os.OpenRoot(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proof, err := revalidatePrune(ctx, handle, "docs/ocean.md")
+			handle.Close()
+			if err != nil || len(proof) == 0 {
+				t.Fatalf("prune proof: %v", err)
+			}
+			writeFixture(t, root, "docs/ocean.md", ocean)
+			generation := rand.Text()
+			if err := knowledge.EnsureIndex(ctx, repo.ID, generation); err != nil {
+				t.Fatal(err)
+			}
+			record := sidecar.IndexedFile{DocumentID: sum([]byte("docs/ocean.md")), Fingerprint: sum([]byte(ocean))}
+			var conflict *sidecar.RemoteError
+			if err := knowledge.RemoveFile(ctx, repo.ID, generation, repo.Path, record, proof); !errors.As(err, &conflict) || conflict.Code != -32113 {
+				t.Fatalf("stale proof was not rejected: %v", err)
+			}
+			if spans, err := knowledge.IndexSpans(ctx, repo.ID, record.DocumentID); err != nil || len(spans) != 2 {
+				t.Fatalf("stale proof affected stored chunks: %v %v", spans, err)
+			}
+			if err := os.Remove(filepath.Join(root, "docs", "ocean.md")); err != nil {
+				t.Fatal(err)
+			}
+			writeFixture(t, root, "src/demo.go", "package demo\nfunc Bike() {}\n")
+			if progress, err := index.Run(ctx, nil); err != nil || progress.Removed != 1 || progress.FilesIndexed != 1 {
+				t.Fatalf("incremental index %+v %v", progress, err)
+			}
+			spans, err = knowledge.IndexSpans(ctx, repo.ID, fileID)
+			if err != nil || len(spans) != 2 || spans[1].StartLine != 2 {
+				t.Fatalf("stale spans remained %+v %v", spans, err)
+			}
+		})
+	}
+}

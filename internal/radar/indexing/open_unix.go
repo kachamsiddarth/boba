@@ -1,0 +1,17 @@
+//go:build unix
+
+package indexing
+
+import (
+	"os"
+	"syscall"
+)
+
+func openRead(root *os.Root, path string) (*os.File, error) {
+	return root.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+}
+
+func singleLink(_ *os.File, info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Nlink == 1
+}

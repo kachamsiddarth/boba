@@ -13,7 +13,8 @@ import (
 )
 
 var knowledgeMethods = [...]string{"knowledge.capabilities", "embedding.profile", "embedding.health", "embedding.documents", "embedding.query",
-	"storage.health", "storage.ensure", "storage.put", "storage.get", "storage.search", "storage.deleteDocument"}
+	"storage.health", "storage.ensure", "storage.put", "storage.get", "storage.search", "storage.deleteDocument",
+	"index.ensure", "index.inventory", "index.replace", "index.remove", "index.spans"}
 
 var ErrKnowledgeDisabled = errors.New("Radar knowledge engine has not been configured")
 
@@ -31,6 +32,7 @@ var knowledgeErrors = map[int]string{
 	-32110: "embedding request deadline exceeded",
 	-32111: "embedding input exceeds provider limits",
 	-32112: "Ollama could not run the model; check the local Ollama server and runner installation",
+	-32113: "indexed file changed in another session; rescan before writing",
 }
 
 const (
