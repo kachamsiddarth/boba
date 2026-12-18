@@ -9,7 +9,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test test/protocol.test.mjs test/knowledge.test.mjs"
+    "test": "npm run build && node --test test/protocol.test.mjs test/knowledge.test.mjs test/indexing.test.mjs"
   },
   "devDependencies": {
     "@types/node": "24.10.0",

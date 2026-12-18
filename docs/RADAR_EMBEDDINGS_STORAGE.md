@@ -1,9 +1,10 @@
 # Radar local embeddings and storage
 
 An embedding is a vector of numbers that represents a piece of text. Phase 2
-turns supplied text into local embeddings and persists synthetic chunks in
-SQLite. It provides an exact nearest-neighbor operation for testing. Repository
-discovery, indexing, suggestions, and prompt integration stay outside Phase 2.
+turns supplied text into local embeddings and persists chunks in SQLite.
+It provides an exact nearest-neighbor operation. See
+[Radar repository discovery and indexing](RADAR_INDEXING.md) for indexing
+explicitly selected local checkouts.
 
 Go owns configuration and launches the existing stdio sidecar. Node selects one
 provider, uses LangChain's embedding interface for document and query processing,
@@ -147,8 +148,6 @@ go test ./internal/radar/sidecar -run TestWindowsKnowledgeProviders/ollama -coun
 Remove-Item Env:BOBA_TEST_RADAR_OLLAMA
 ```
 
-The Windows development installation listed the expected Nomic model, but its
-`/api/embed` endpoint could not start inference because its runner binary was
-missing. The mock Ollama tests and real Windows Transformers.js round trip cover
-the available paths. A successful live Ollama test still requires a working
-runner. The sidecar runs under the same OS user as Boba.
+Live Ollama tests require a working local runner with the configured model
+already installed. Transformers.js tests require the verified local assets
+above. The sidecar runs under the same OS user as Boba.

@@ -4,6 +4,8 @@ import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { KnowledgeError, parseVector } from "./embeddings.js";
 import type { Profile } from "./embeddings.js";
+import { hash } from "./chunks.js";
+import type { Span } from "./chunks.js";
 
 export interface Chunk {
   id: string; documentId: string; repositoryId: string; sourcePath: string; index: number;
@@ -79,7 +81,19 @@ export class Storage {
           CREATE INDEX by_document ON chunks(collection,document_id);
           CREATE INDEX by_repository ON chunks(collection,repository_id,label);
         `);
-      } else if (app !== applicationID || version !== 1) throw new KnowledgeError(-32106);
+      } else if (app !== applicationID || (version !== 1 && version !== 2 && version !== 3)) throw new KnowledgeError(-32106);
+      if (version === 0 || version === 1) db.exec(`
+        CREATE TABLE indexed_repositories(collection TEXT PRIMARY KEY REFERENCES collections(name)) STRICT;
+        CREATE TABLE indexed_files(collection TEXT NOT NULL REFERENCES indexed_repositories(collection),
+          document_id TEXT NOT NULL, fingerprint TEXT NOT NULL, source_path TEXT NOT NULL, language TEXT NOT NULL,
+          PRIMARY KEY(collection,document_id)) STRICT;
+        ALTER TABLE chunks ADD COLUMN start_line INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE chunks ADD COLUMN end_line INTEGER NOT NULL DEFAULT 0;
+      `);
+      if (version !== 3) db.exec(`
+        ALTER TABLE indexed_repositories ADD COLUMN generation TEXT NOT NULL DEFAULT '';
+        PRAGMA user_version=3;
+      `);
       if (db.prepare("PRAGMA quick_check(1)").get()?.quick_check !== "ok") throw new KnowledgeError(-32106);
       const pageSize = Number(db.prepare("PRAGMA page_size").get()?.page_size);
       db.exec("PRAGMA max_page_count=" + Math.floor(maxFile / pageSize) + "; COMMIT");
@@ -99,15 +113,109 @@ export class Storage {
 
   ensure(name: string, profile: Profile) {
     return this.write((db) => {
-      const row = db.prepare("SELECT profile_id, profile FROM collections WHERE name=?").get(name);
-      if (row) {
-        if (row.profile_id !== profile.id || row.profile !== JSON.stringify(profile)) throw new KnowledgeError(-32105);
-      } else {
-        if (Number(db.prepare("SELECT count(*) AS count FROM collections").get()?.count) >= 32) throw new KnowledgeError(-32109);
-        db.prepare("INSERT INTO collections VALUES (?,?,?)").run(name, profile.id, JSON.stringify(profile));
-      }
+      if (this.isIndexed(name)) throw new KnowledgeError(-32105);
+      this.ensureCollection(db,name,profile);
       return { profile };
     });
+  }
+
+  private ensureCollection(db: DatabaseSync, name: string, profile: Profile): void {
+    const row = db.prepare("SELECT profile_id, profile FROM collections WHERE name=?").get(name);
+    if (row) {
+      if (row.profile_id !== profile.id || row.profile !== JSON.stringify(profile)) throw new KnowledgeError(-32105);
+    } else {
+      if (Number(db.prepare("SELECT count(*) AS count FROM collections").get()?.count) >= 32) throw new KnowledgeError(-32109);
+      db.prepare("INSERT INTO collections VALUES (?,?,?)").run(name, profile.id, JSON.stringify(profile));
+    }
+  }
+
+  isIndexed(name: string): boolean {
+    return !!this.open().prepare("SELECT 1 FROM indexed_repositories WHERE collection=?").get(name);
+  }
+
+  ensureIndex(repo: string, profile: Profile, generation: string) {
+    return this.write((db) => {
+      if (!this.isIndexed(repo)) {
+        if (db.prepare("SELECT 1 FROM collections WHERE name=?").get(repo)) throw new KnowledgeError(-32105);
+        this.ensureCollection(db,repo,profile);
+        db.prepare("INSERT INTO indexed_repositories VALUES (?,?)").run(repo,generation);
+      }
+      this.check(repo,profile);
+      db.prepare("UPDATE indexed_repositories SET generation=? WHERE collection=?").run(generation,repo);
+      return { profile };
+    });
+  }
+
+  private indexDB(repo: string, profile: Profile): DatabaseSync {
+    if (!this.isIndexed(repo)) throw new KnowledgeError(-32107);
+    return this.check(repo,profile);
+  }
+
+  inventory(repo: string, profile: Profile, after: string) {
+    return { files: this.indexDB(repo,profile).prepare(
+      "SELECT document_id AS documentId,fingerprint,source_path AS path FROM indexed_files WHERE collection=? AND document_id>? ORDER BY document_id LIMIT 32",
+    ).all(repo,after) };
+  }
+
+  private compareFile(db: DatabaseSync, repo: string, id: string, expected: string): void {
+    const previous = db.prepare("SELECT fingerprint FROM indexed_files WHERE collection=? AND document_id=?").get(repo,id);
+    if ((previous?.fingerprint ?? "") !== expected) throw new KnowledgeError(-32113);
+  }
+
+  private checkGeneration(db: DatabaseSync, repo: string, generation: string): void {
+    const row = db.prepare("SELECT generation FROM indexed_repositories WHERE collection=?").get(repo);
+    if (!generation || row?.generation !== generation) throw new KnowledgeError(-32113);
+  }
+
+  private capacity(db: DatabaseSync, collection: string, extra: number): void {
+    if (Number(db.prepare("SELECT count(*) AS count FROM chunks WHERE collection=?").get(collection)?.count) + extra > 4096 ||
+        Number(db.prepare("SELECT count(*) AS count FROM chunks").get()?.count) + extra > 8192) throw new KnowledgeError(-32109);
+  }
+
+  replaceFile(repo: string, profile: Profile, id: string, expected: string, fingerprint: string, sourcePath: string,
+    language: string, spans: Span[], vectors: string[], generation: string) {
+    if (spans.length !== vectors.length) throw new KnowledgeError(-32103);
+    const encoded = vectors.map(parseVector);
+    return this.write((db) => {
+      this.indexDB(repo,profile);
+      this.checkGeneration(db,repo,generation);
+      this.compareFile(db,repo,id,expected);
+      if (!expected && Number(db.prepare("SELECT count(*) AS count FROM indexed_files WHERE collection=?").get(repo)?.count) >= 4096) {
+        throw new KnowledgeError(-32109);
+      }
+      db.prepare("DELETE FROM chunks WHERE collection=? AND document_id=?").run(repo,id);
+      this.capacity(db,repo,spans.length);
+      const now = new Date().toISOString();
+      const insert = db.prepare("INSERT INTO chunks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+      spans.forEach((part,i) => insert.run(repo,hash(id+":"+i),id,repo,sourcePath,i,part.content,language,
+        profile.id,hash(part.content),now,now,encoded[i],part.startLine,part.endLine));
+      db.prepare(`INSERT INTO indexed_files VALUES (?,?,?,?,?)
+        ON CONFLICT(collection,document_id) DO UPDATE SET fingerprint=excluded.fingerprint,
+        source_path=excluded.source_path,language=excluded.language`).run(repo,id,fingerprint,sourcePath,language);
+      return { chunks: spans.length };
+    });
+  }
+
+  removeFile(repo: string, profile: Profile, id: string, expected: string, generation: string, verifyFilesystem: () => void) {
+    return this.write((db) => {
+      this.indexDB(repo,profile);
+      this.checkGeneration(db,repo,generation);
+      this.compareFile(db,repo,id,expected);
+      verifyFilesystem();
+      const count = db.prepare("DELETE FROM chunks WHERE collection=? AND document_id=?").run(repo,id).changes;
+      db.prepare("DELETE FROM indexed_files WHERE collection=? AND document_id=?").run(repo,id);
+      verifyFilesystem();
+      return { chunks: Number(count) };
+    });
+  }
+
+  fileSpans(repo: string, profile: Profile, id: string) {
+    const db = this.indexDB(repo,profile);
+    const metadata = db.prepare("SELECT source_path AS sourcePath, language FROM indexed_files WHERE collection=? AND document_id=?").get(repo,id);
+    if (!metadata) throw new KnowledgeError(-32107);
+    return { repositoryId:repo, sourcePath: String(metadata.sourcePath), language: String(metadata.language),
+      spans: db.prepare(`SELECT start_line AS startLine, end_line AS endLine
+        FROM chunks WHERE collection=? AND document_id=? ORDER BY chunk_index LIMIT 64`).all(repo,id) };
   }
 
   private check(name: string, profile?: Profile) {
@@ -123,13 +231,13 @@ export class Storage {
   put(name: string, profile: Profile, chunk: Chunk, vector: string) {
     const bytes = parseVector(vector);
     return this.write((db) => {
+      if (this.isIndexed(name)) throw new KnowledgeError(-32105);
       this.check(name, profile);
       if (db.prepare("SELECT 1 FROM chunks WHERE collection=? AND id=?").get(name,chunk.id)) throw new KnowledgeError(-32108);
-      if (Number(db.prepare("SELECT count(*) AS count FROM chunks WHERE collection=?").get(name)?.count) >= 4096 ||
-          Number(db.prepare("SELECT count(*) AS count FROM chunks").get()?.count) >= 8192) throw new KnowledgeError(-32109);
+      this.capacity(db,name,1);
       const now = new Date().toISOString();
       const hash = createHash("sha256").update(chunk.content).digest("hex");
-      db.prepare("INSERT INTO chunks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run(name,chunk.id,chunk.documentId,chunk.repositoryId,
+      db.prepare("INSERT INTO chunks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,0)").run(name,chunk.id,chunk.documentId,chunk.repositoryId,
         chunk.sourcePath,chunk.index,chunk.content,chunk.label,profile.id,hash,now,now,bytes);
       return this.get(name, chunk.id);
     });
@@ -143,6 +251,7 @@ export class Storage {
 
   delete(name: string, documentId: string) {
     return this.write((db) => {
+      if (this.isIndexed(name)) throw new KnowledgeError(-32105);
       this.check(name);
       return { deleted: Number(db.prepare("DELETE FROM chunks WHERE collection=? AND document_id=?").run(name,documentId).changes) };
     });

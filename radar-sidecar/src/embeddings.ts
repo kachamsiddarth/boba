@@ -26,6 +26,7 @@ export const messages = {
   [-32110]: "Embedding request deadline exceeded",
   [-32111]: "Embedding input exceeds provider limits",
   [-32112]: "Ollama could not run the model. Check the local Ollama server and runner installation",
+  [-32113]: "Indexed file changed in another session. Rescan before writing",
 } as const;
 export class KnowledgeError extends Error {
   constructor(readonly code: keyof typeof messages) { super(messages[code]); }
@@ -34,13 +35,13 @@ export class KnowledgeError extends Error {
 export interface Profile {
   id: string; provider: "ollama" | "transformers"; model: string; revision: string;
   dimensions: number; normalization: "l2-float32";
-  documentPrefix: string; queryPrefix: string; chunkerVersion: 0; schemaVersion: 1;
+  documentPrefix: string; queryPrefix: string; chunkerVersion: number; schemaVersion: 1;
 }
 
-export function profile(provider: Profile["provider"], model: string, revision: string): Profile {
+export function profile(provider: Profile["provider"], model: string, revision: string, chunkerVersion = 0): Profile {
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision)) throw new KnowledgeError(-32103);
   const fields = { provider, model, revision, dimensions, normalization: "l2-float32", documentPrefix,
-    queryPrefix, chunkerVersion: 0, schemaVersion: 1 } as const;
+    queryPrefix, chunkerVersion, schemaVersion: 1 } as const;
   return { id: createHash("sha256").update(JSON.stringify(fields)).digest("hex"), ...fields };
 }
 

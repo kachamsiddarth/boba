@@ -8,6 +8,7 @@ require (
 	charm.land/lipgloss/v2 v2.0.6
 	github.com/charmbracelet/x/ansi v0.12.0
 	github.com/cloudflare/circl v1.6.5
+	github.com/git-lfs/wildmatch/v2 v2.0.1
 	github.com/google/go-github/v80 v80.0.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3

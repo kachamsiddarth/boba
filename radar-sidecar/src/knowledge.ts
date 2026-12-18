@@ -1,6 +1,8 @@
-import { isAbsolute } from "node:path";
-import { KnowledgeError, Ollama, Transformers } from "./embeddings.js";
+import { lstatSync, realpathSync } from "node:fs";
+import { isAbsolute, join, parse, resolve } from "node:path";
+import { KnowledgeError, Ollama, Transformers, profile } from "./embeddings.js";
 import type { Profile, Provider } from "./embeddings.js";
+import { chunkerVersion, hash, maxFileBytes, splitSource } from "./chunks.js";
 import { fields, object } from "./protocol.js";
 import { Storage } from "./storage.js";
 import type { Chunk, ChunkInfo, Filter } from "./storage.js";
@@ -8,11 +10,13 @@ export { KnowledgeError };
 
 export const knowledgeMethods = ["knowledge.capabilities","embedding.profile","embedding.health",
   "embedding.documents","embedding.query","storage.health","storage.ensure","storage.put","storage.get",
-  "storage.search","storage.deleteDocument"] as const;
+  "storage.search","storage.deleteDocument","index.ensure","index.inventory","index.replace","index.remove","index.spans"] as const;
 export type KnowledgeMethod = typeof knowledgeMethods[number];
 export type KnowledgeResult = { providers: string[]; active: string; dimensions: number; maxBatch: number } |
   { profile: Profile; vectors?: string[] } | { status: "ok" } | { chunk: ChunkInfo } |
-  { matches: { chunk: ChunkInfo; score: number }[] } | { deleted: number };
+  { matches: { chunk: ChunkInfo; score: number }[] } | { deleted: number } |
+  { files: Record<string, unknown>[] } | { chunks: number } |
+  { repositoryId: string; sourcePath: string; language: string; spans: Record<string, unknown>[] };
 
 class InvalidParams extends Error {}
 export function isInvalidParams(err: unknown): boolean { return err instanceof InvalidParams; }
@@ -31,6 +35,48 @@ function label(value: unknown): value is string {
 function source(value: unknown): value is string {
   return typeof value === "string" && (value === "" || value.length <= 240 &&
     value.split("/").every((part) => /^[a-zA-Z0-9_. -]+$/.test(part) && part !== "." && part !== ".."));
+}
+function digest(value: unknown, empty = false): value is string {
+  return typeof value === "string" && (empty && value === "" || /^[a-f0-9]{64}$/.test(value));
+}
+function sourcePath(value: unknown, maxBytes = 240): value is string {
+  return typeof value === "string" && Buffer.byteLength(value) <= maxBytes &&
+    value.split("/").every((part) => part && part !== "." && part !== ".." && !/[\\:<>|"*?\x00-\x1f]/.test(part));
+}
+function indexedProfile(base: Profile): Profile {
+  return profile(base.provider,base.model,base.revision,chunkerVersion);
+}
+
+function generationID(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Z2-7]{26}$/.test(value);
+}
+
+function pruneCheck(repo: string, root: unknown, observations: unknown, signal: AbortSignal): () => void {
+  validate(typeof root === "string" && isAbsolute(root) && root === resolve(root) && root !== parse(root).root &&
+    (process.platform !== "win32" || /^[A-Za-z]:\\/.test(root)) &&
+    hash(process.platform === "win32" ? root.replaceAll("\\","/") : root) === repo &&
+    Array.isArray(observations) && observations.length >= 2 && observations.length <= 110);
+  const entries = observations.map((entry: unknown) => {
+    validate(object(entry) && fields(entry,"path","stamp") && (entry.path === "." || sourcePath(entry.path, 256)));
+    const {path, stamp} = entry;
+    validate(stamp === null || object(stamp) && fields(stamp,"mode","modifiedMillis","size") &&
+      (stamp.mode === "file" || stamp.mode === "directory" || stamp.mode === "link") &&
+      Number.isSafeInteger(stamp.modifiedMillis) && Number.isSafeInteger(stamp.size));
+    return {path,stamp};
+  });
+  validate(entries[0].path === "." && entries[0].stamp?.mode === "directory");
+  return () => {
+    signal.throwIfAborted();
+    if (realpathSync(root) !== root) throw new KnowledgeError(-32113);
+    for (const {path,stamp} of entries) {
+      const info = lstatSync(join(root,path), { bigint: true, throwIfNoEntry: false });
+      if (!stamp && !info) continue;
+      if (!stamp || !info ||
+        (info.isDirectory() ? "directory" : info.isSymbolicLink() ? "link" : info.isFile() ? "file" : "") !== stamp.mode ||
+        Number(info.mtimeNs / 1_000_000n) !== stamp.modifiedMillis ||
+        stamp.mode === "file" && Number(info.size) !== stamp.size) throw new KnowledgeError(-32113);
+    }
+  };
 }
 
 function chunk(value: unknown): Chunk {
@@ -127,16 +173,82 @@ export class Knowledge {
           typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && limit <= 5);
         const selection = filter(params.filter);
         const active = await this.engine.inspect(signal);
-        store(() => this.storage.checkProfile(name,active));
+        const target = store(() => this.storage.isIndexed(name)) ? indexedProfile(active) : active;
+        store(() => this.storage.checkProfile(name,target));
         const embedded = await this.engine.embed([query],true,signal,active);
         signal.throwIfAborted();
-        return store(() => this.storage.search(name,embedded.profile,embedded.vectors[0],selection,limit));
+        return store(() => this.storage.search(name,target,embedded.vectors[0],selection,limit));
       }
       case "storage.deleteDocument": {
         const key = params.documentId;
         validate(fields(params,"collection","documentId") && id(key));
         return store(() => this.storage.delete(name,key));
       }
+      case "index.ensure":
+      case "index.inventory":
+      case "index.replace":
+      case "index.remove":
+      case "index.spans":
+        validate(digest(name));
+        return this.index(method,name,params,signal);
     }
+  }
+
+  private async index(method: `index.${string}`, repo: string, params: Record<string, unknown>, signal: AbortSignal): Promise<KnowledgeResult> {
+    const base = await this.engine.inspect(signal);
+    const active = indexedProfile(base);
+    signal.throwIfAborted();
+    if (method === "index.ensure") {
+      const generation = params.generation;
+      validate(fields(params,"collection","generation") && generationID(generation));
+      return store(() => this.storage.ensureIndex(repo,active,generation));
+    }
+    if (method === "index.inventory") {
+      const after = params.after;
+      validate(fields(params,"collection","after") && digest(after,true));
+      return store(() => this.storage.inventory(repo,active,after));
+    }
+    const id = params.documentId;
+    validate(digest(id));
+    if (method === "index.spans") {
+      validate(fields(params,"collection","documentId"));
+      return store(() => this.storage.fileSpans(repo,active,id));
+    }
+    const expected = params.expected;
+    const generation = params.generation;
+    validate(generationID(generation));
+    if (method === "index.remove") {
+      validate(fields(params,"collection","documentId","expected","generation","root","observations") && digest(expected));
+      const check = pruneCheck(repo,params.root,params.observations,signal);
+      return store(() => this.storage.removeFile(repo,active,id,expected,generation,check));
+    }
+    const { content, fingerprint, path, language, boundaries } = params;
+    validate(method === "index.replace" &&
+      fields(params,"collection","documentId","expected","content","fingerprint","path","language","boundaries","generation") &&
+      digest(expected,true) && digest(fingerprint) && sourcePath(path) &&
+      (language === "go" || language === "markdown" || language === "text") &&
+      typeof content === "string" && content.length <= 4*Math.ceil(maxFileBytes/3) && Array.isArray(boundaries) && boundaries.length <= 128);
+    const bytes = Buffer.from(content,"base64");
+    validate(bytes.length > 0 && bytes.length <= maxFileBytes && bytes.toString("base64") === content && hash(bytes) === fingerprint &&
+      hash(path) === id);
+    let decoded: string;
+    try { decoded = new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes); }
+    catch { throw new InvalidParams(); }
+    const lineCount = decoded.split("\n").length;
+    validate(!/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(decoded) &&
+      (language === "go" || boundaries.length === 0) &&
+      boundaries.every((line,i) => Number.isSafeInteger(line) && line >= 1 && line <= lineCount && (!i || line > boundaries[i-1])));
+    const spans = splitSource(decoded,language,boundaries);
+    if (spans.length > 64) throw new KnowledgeError(-32109);
+    store(() => this.storage.checkProfile(repo,active));
+    const vectors: string[] = [];
+    for (let i=0;i<spans.length;i+=2) {
+      signal.throwIfAborted();
+      const batch = spans.slice(i,i+2).map((part) => part.content);
+      const embedded = await this.engine.embed(batch,false,signal,base);
+      vectors.push(...embedded.vectors);
+    }
+    signal.throwIfAborted();
+    return store(() => this.storage.replaceFile(repo,active,id,expected,fingerprint,path,language,spans,vectors,generation));
   }
 }

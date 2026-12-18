@@ -1,6 +1,12 @@
 package app
 
-import "boba/internal/radar/sidecar"
+import (
+	"context"
+	"errors"
+
+	"boba/internal/radar/indexing"
+	"boba/internal/radar/sidecar"
+)
 
 // RadarKnowledge exposes typed, explicitly enabled local diagnostics.
 func (a *Application) RadarKnowledge() (*sidecar.Knowledge, error) {
@@ -8,4 +14,17 @@ func (a *Application) RadarKnowledge() (*sidecar.Knowledge, error) {
 		return nil, sidecar.ErrKnowledgeDisabled
 	}
 	return a.radarSidecar.Knowledge()
+}
+
+// NewRadarIndexer opts into discovery under explicitly selected roots. The
+// existing Device Flow connection is checked before Radar activation.
+func (a *Application) NewRadarIndexer(ctx context.Context, roots []string) (*indexing.Service, error) {
+	knowledge, err := a.RadarKnowledge()
+	if err != nil {
+		return nil, err
+	}
+	if _, _, _, err := a.GitHubStatus(ctx); err != nil {
+		return nil, errors.New("Radar requires a valid GitHub connection; check /github status")
+	}
+	return indexing.New(roots, knowledge)
 }
