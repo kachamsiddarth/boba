@@ -2,6 +2,9 @@
 
 A sidecar is a separate process that Boba starts and supervises. Go owns the application, permissions, and process lifetime. The Radar sidecar runs compiled TypeScript in Node.js, where a later phase can add LangChain.js. Phase 1 provides a diagnostics protocol and process manager.
 
+For the opt-in Phase 2 engine and its developer setup, see
+[Radar local embeddings and storage](RADAR_EMBEDDINGS_STORAGE.md).
+
 ## Build and test
 
 Developers need Node.js 24 and npm. From the Boba repository root on Windows:

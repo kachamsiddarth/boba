@@ -134,7 +134,7 @@ func (m *Manager) ready(ctx context.Context) (*process, error) {
 	}
 	var result handshakeResult
 	err = p.call(startup, handshake, emptyParams, &result)
-	if err == nil && (result.Version != version || !validCapabilities(result.Methods)) {
+	if err == nil && (result.Version != version || !validCapabilities(result.Methods, m.cfg.Command.knowledge)) {
 		err = ErrProtocol
 	}
 	if err != nil {
@@ -153,8 +153,11 @@ func (m *Manager) ready(ctx context.Context) (*process, error) {
 	return p, nil
 }
 
-func validCapabilities(methods []string) bool {
+func validCapabilities(methods []string, knowledge bool) bool {
 	expected := []string{handshake, health, ping, shutdown, delay}
+	if knowledge {
+		expected = append(expected, knowledgeMethods[:]...)
+	}
 	return len(methods) == len(expected) && slices.Equal(slices.Sorted(slices.Values(methods)), slices.Sorted(slices.Values(expected)))
 }
 
