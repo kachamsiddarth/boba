@@ -13,6 +13,7 @@ import (
 type Command struct {
 	executable, entry string
 	args              []string
+	knowledge         bool
 }
 
 // Development uses a trusted Node install and a compiled JavaScript entrypoint.

@@ -1,9 +1,24 @@
 import { Console } from "node:console";
 import { fields, isMethod, maxFrame, maxPending, methods, object, validID, version } from "./protocol.js";
 import type { Request, Response } from "./protocol.js";
+import type { Knowledge, KnowledgeMethod } from "./knowledge.js";
 
 // Install before loading any future optional runtime dependencies.
 globalThis.console = new Console({ stdout: process.stderr, stderr: process.stderr });
+
+let knowledge: Knowledge | undefined;
+let knowledgeProtocol: typeof import("./knowledge.js") | undefined;
+if (process.argv.length > 2) {
+  try {
+    if (process.argv.length !== 4 || process.argv[2] !== "--knowledge") throw new Error();
+    knowledgeProtocol = await import("./knowledge.js");
+    knowledge = new knowledgeProtocol.Knowledge(JSON.parse(process.argv[3]));
+  } catch {
+    process.stderr.write("Radar knowledge configuration invalid\n");
+    process.exit(1);
+  }
+}
+let work: { id: string; abort: AbortController } | undefined;
 
 const pending = new Map<string, NodeJS.Timeout>();
 const frame = Buffer.allocUnsafe(maxFrame);
@@ -19,6 +34,8 @@ function stop(code = 0): void {
   stopping = true;
   for (const timer of pending.values()) clearTimeout(timer);
   pending.clear();
+  work?.abort.abort();
+  try { knowledge?.close(); } catch { code = 1; }
   process.stdin.destroy();
   process.exitCode = code;
 }
@@ -41,7 +58,7 @@ function dispatch(request: Request): void {
   switch (request.method) {
     case "system.handshake":
       ready = true;
-      reply({ protocolVersion: version, methods });
+      reply({ protocolVersion: version, methods: knowledgeProtocol ? [...methods,...knowledgeProtocol.knowledgeMethods] : methods });
       break;
     case "system.health": reply({ status: "ok" }); break;
     case "system.ping": reply({ message: "pong" }); break;
@@ -82,6 +99,7 @@ function receive(bytes: Uint8Array): void {
     if (value.protocolVersion !== version || !fields(value, "jsonrpc", "protocolVersion", "method", "params") ||
         !object(value.params) || !fields(value.params, "id") || !validID(value.params.id)) return;
     const id = value.params.id;
+    if (work?.id === id) work.abort.abort();
     const timer = pending.get(id);
     if (timer) {
       clearTimeout(timer);
@@ -104,6 +122,11 @@ function receive(bytes: Uint8Array): void {
     failure(id, -32600, "Invalid request");
     return;
   }
+  const method = knowledgeProtocol?.knowledgeMethods.find((candidate) => candidate === value.method);
+  if (method && knowledge) {
+    runKnowledge(knowledge,method,id,value.params);
+    return;
+  }
   if (!isMethod(value.method)) {
     failure(id, -32601, "Unknown method");
     return;
@@ -122,6 +145,32 @@ function receive(bytes: Uint8Array): void {
   } else {
     failure(id, -32602, "Invalid parameters");
   }
+}
+
+function runKnowledge(engine: Knowledge, method: KnowledgeMethod, id: string, params: unknown): void {
+  if (!ready) { failure(id,-32000,"Handshake required"); return; }
+  if (work) { failure(id,-32002,"Knowledge engine busy"); return; }
+  const active = { id, abort:new AbortController() };
+  work = active;
+  const deadline = setTimeout(() => active.abort.abort(new Error("deadline")),30_000);
+  void engine.call(method,params,active.abort.signal).then((result) => {
+    if (stopping) return;
+    if (active.abort.signal.aborted) {
+      failure(id,-32800,"Request cancelled");
+      return;
+    }
+    const frame = JSON.stringify({ jsonrpc:"2.0", protocolVersion:version, id, success:true, result });
+    if (Buffer.byteLength(frame) > maxFrame) { failure(id,-32603,"Response exceeded frame limit"); return; }
+    if (!process.stdout.write(frame+"\n")) process.stdin.pause();
+  }).catch((err: unknown) => {
+    if (stopping) return;
+    if (active.abort.signal.aborted) {
+      const timedOut = active.abort.signal.reason instanceof Error && active.abort.signal.reason.message === "deadline";
+      failure(id,timedOut?-32110:-32800,timedOut?"Embedding request deadline exceeded":"Request cancelled");
+    } else if (knowledgeProtocol?.isInvalidParams(err)) failure(id,-32602,"Invalid parameters");
+    else if (knowledgeProtocol && err instanceof knowledgeProtocol.KnowledgeError) failure(id,err.code,err.message);
+    else failure(id,-32603,"Knowledge operation failed");
+  }).finally(() => { clearTimeout(deadline); work = undefined; });
 }
 
 process.stdin.on("data", (chunk: Buffer) => {

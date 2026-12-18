@@ -17,8 +17,8 @@ export type Request = {
 export type Cancel = {
   jsonrpc: "2.0"; protocolVersion: number; method: "$/cancelRequest"; params: { id: string };
 };
-type Result = { protocolVersion: number; methods: readonly Method[] } |
-  { status: "ok" } | { message: "pong" } | { stopped: true } | { elapsed: true };
+type Result = { protocolVersion: number; methods: readonly string[] } |
+  { status: "ok" } | { message: "pong" } | { stopped: true } | { elapsed: true } | KnowledgeResult;
 export type Response = {
   jsonrpc: "2.0"; protocolVersion: number; id: string | null;
 } & ({ success: true; result: Result } | { success: false; error: { code: number; message: string } });
@@ -35,3 +35,4 @@ export function validID(value: unknown): value is string {
 export function isMethod(value: unknown): value is Method {
   return methods.some((method) => method === value);
 }
+import type { KnowledgeResult } from "./knowledge.js";

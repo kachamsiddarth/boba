@@ -38,6 +38,9 @@ var (
 type RemoteError struct{ Code int }
 
 func (e *RemoteError) Error() string {
+	if message, ok := knowledgeErrors[e.Code]; ok {
+		return message
+	}
 	return fmt.Sprintf("Radar sidecar rejected request (code %d)", e.Code)
 }
 
