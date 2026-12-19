@@ -20,9 +20,13 @@ import (
 func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bool)) *cobra.Command {
 	var roots []string
 	var entry, provider, modelDir string
+	var radarContextBytes int
 	command := &cobra.Command{
 		Use: "tui", Short: "Open an interactive Boba conversation", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if radarContextBytes < 1 || radarContextBytes > app.MaxRadarContextBytes {
+				return fmt.Errorf("--radar-context-bytes must be between 1 and %d", app.MaxRadarContextBytes)
+			}
 			in, inOK := cmd.InOrStdin().(*os.File)
 			out, outOK := cmd.OutOrStdout().(*os.File)
 			if !inOK || !outOK || !term.IsTerminal(int(in.Fd())) || !term.IsTerminal(int(out.Fd())) {
@@ -58,6 +62,7 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 				return err
 			}
 			settings := tui.Settings{Workspace: workspace, LogLevel: cfg.Logging.Level, ContextEnabled: cfg.Context != nil, OpenBrowser: openBrowser}
+			settings.RadarContextBytes = radarContextBytes
 			if len(roots) != 0 {
 				settings.RadarSetupError = radarErr
 				settings.OpenRadar = func(ctx context.Context) (tui.Radar, error) {
@@ -87,6 +92,7 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 	command.Flags().StringVar(&entry, "radar-entry", "", "Use a compiled local Radar sidecar entrypoint for development")
 	command.Flags().StringVar(&provider, "radar-provider", sidecar.ProviderOllama, "Local Radar embedding provider (ollama or transformers)")
 	command.Flags().StringVar(&modelDir, "radar-model-dir", "", "Absolute local model directory for Transformers.js")
+	command.Flags().IntVar(&radarContextBytes, "radar-context-bytes", app.DefaultRadarContextBytes, "Maximum bytes of pinned Radar context shared with the model per opted-in turn")
 	return command
 }
 

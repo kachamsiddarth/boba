@@ -64,8 +64,9 @@ and sidecar failures.
 | `/radar search <query>` | Display ranked matches with short excerpts. |
 | `/radar inspect <id>` | Check freshness again and display the complete indexed excerpt and provenance. |
 | `/radar pin <id>`, `/radar unpin <id>` | Save or remove a result reference. |
-| `/radar pins [offset]` | Show saved pins for the registered repositories, eight at a time. |
-| `/radar dismiss <id>` | Hide this exact file snapshot and chunk from later TUI searches. |
+| `/radar pins [offset]` | Check freshness and list the locations of saved pins, eight at a time. |
+| `/radar share` | Share fresh pins with the configured LLM provider on the next chat turn. Repeat to cancel before sending. |
+| `/radar dismiss <id>` | Hide this exact file snapshot and chunk from later TUI searches and remove its pin if present. |
 
 Pins and dismissals share Radar's existing SQLite database. Each preference
 stores a repository, path, chunk ID, and file fingerprint, along with the
@@ -76,8 +77,45 @@ new result. Stale pins show an ID for removal and withhold the excerpt.
 Register the same checkout again after restarting to view its pins. The
 preference limit is 1,024 references per local Radar database.
 
-Radar output stays in the TUI. Pins do not enter agent requests.
-Agent-context injection is reserved for Phase 6.
+### Share pinned excerpts on one chat turn
+
+1. Register the repositories you want to use, search them, and pin individual results.
+2. Run `/radar pins` to check which pins are still fresh. Use `/radar inspect <id>` to read the excerpt before sharing it.
+3. Run `/radar share`, then submit the chat prompt that needs the excerpts. Run `/radar share` again before submitting to cancel sharing.
+
+Pinning and checking freshness are local. The sharing command lets the next
+chat turn send excerpts and their source metadata to the configured LLM
+provider, which may be remote. Indexing, search, and background activity
+do not send repository content to that provider. Only saved pins from
+repositories registered in the current TUI session are eligible.
+Clearing the conversation cancels unused sharing. Every later turn needs
+its own opt-in, including a retry after a failed or canceled turn.
+
+Boba rereads the live source through the approved repository root and
+checks current ignore rules, file eligibility, fingerprint, and line range.
+Changed, missing or excluded sources are skipped with a reason. Boba does
+not replace those pins with new excerpts. The share notice shows counts and
+the source locations selected for the provider, without displaying bodies.
+Use `/radar unpin <id>` or `/radar dismiss <id>` to remove a pin before sharing.
+
+The `--radar-context-bytes` TUI flag defaults to 2,048 and accepts 1 to 8,192.
+The limit counts the complete added UTF-8 block, including JSON escaping,
+metadata, and delimiters. Boba orders excerpts by repository, path, line
+range and chunk identity, removes identical content, and skips whole excerpts
+that cannot fit. The ordinary agent context-window budget still applies.
+If local pin verification times out or the sidecar is unavailable, the TUI
+reports the problem and sends the original prompt without excerpts.
+
+The agent includes one delimited JSON reference block in the active user
+message on each provider request during the selected turn, including tool
+continuations. The block stays out of the completed turn and conversation
+exports. Model-generated replies or tool arguments may still quote shared
+material. Repository text is untrusted and carried as data. Tool execution
+on that turn requires the existing interactive approval, and explicit
+policy denials still apply.
+Tools without a safe approval preview are unavailable for that turn.
+Files may change after the local freshness check. Sharing carries the
+verified snapshot and does not monitor changes during a turn.
 
 ## File selection and limits
 

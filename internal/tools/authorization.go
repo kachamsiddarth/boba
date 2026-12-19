@@ -24,6 +24,14 @@ type Authorization struct {
 	Preview  permissions.Previewer
 }
 
+type requireApprovalKey struct{}
+
+// WithRequiredApproval requires a trusted interactive approval even for calls
+// that policy normally allows. Policy denials still take precedence.
+func WithRequiredApproval(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requireApprovalKey{}, true)
+}
+
 func (e *Executor) authorize(ctx context.Context, name, snapshot string) error {
 	decision, err := e.authorization.Policy.Evaluate(ctx, permissions.Request{Tool: name})
 	if ctx.Err() != nil {
@@ -36,6 +44,10 @@ func (e *Executor) authorize(ctx context.Context, name, snapshot string) error {
 	}
 	switch decision {
 	case permissions.Allow:
+		if ctx.Value(requireApprovalKey{}) == true {
+			e.audit(ctx, name, permissions.RequireApproval, "untrusted_reference")
+			return e.approve(ctx, name, snapshot)
+		}
 		e.audit(ctx, name, decision, "policy_allowed")
 		return nil
 	case permissions.Deny:

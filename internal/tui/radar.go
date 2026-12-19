@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"boba/internal/app"
+	"boba/internal/llm"
 	"boba/internal/radar/indexing"
 	"boba/internal/radar/sidecar"
 	tea "charm.land/bubbletea/v2"
@@ -30,7 +31,8 @@ type Radar interface {
 const radarHelp = "/radar status · /radar repos · /radar register <repository-id>\n" +
 	"/radar search <query> · /radar inspect <id> · /radar pins [offset]\n" +
 	"/radar pin <id> · /radar unpin <id> · /radar dismiss <id>\n" +
-	"/radar refresh · /radar pause · /radar resume · /radar cancel"
+	"/radar refresh · /radar pause · /radar resume · /radar cancel\n" +
+	"/radar share   Share pins with the model on the next chat turn"
 
 type radarState struct {
 	service              Radar
@@ -38,9 +40,11 @@ type radarState struct {
 	job, stopping, state string
 	progress             indexing.Progress
 	results, pins        map[string]sidecar.Candidate
+	shareNext, sharing   bool
 }
 
 type radarProgress struct{ progress indexing.Progress }
+type radarShareNotice string
 type radarDone struct {
 	service      Radar
 	text         string
@@ -73,7 +77,7 @@ func (m *model) runRadar(command string) tea.Cmd {
 	}
 	offset := 0
 	switch action {
-	case "help", "status", "repos", "refresh", "pause", "resume", "cancel":
+	case "help", "status", "repos", "refresh", "pause", "resume", "cancel", "share":
 		if len(args) > 1 {
 			m.add("Radar", radarHelp)
 			return nil
@@ -115,6 +119,19 @@ func (m *model) runRadar(command string) tea.Cmd {
 	}
 	radar := &m.radar
 	switch action {
+	case "share":
+		if radar.shareNext {
+			radar.shareNext = false
+			m.add("Radar", "Sharing canceled. Pins stay local.")
+		} else if radar.service == nil || len(radar.service.Repositories()) == 0 {
+			m.add("Radar", "Register a repository with /radar repos and /radar register before sharing pins.")
+		} else if m.cancelTurn != nil {
+			m.add("Radar", "Finish the current chat turn before sharing pins.")
+		} else {
+			radar.shareNext = true
+			m.add("Radar", "Your next chat turn will send fresh saved pins to the configured LLM provider. Tool calls on that turn require approval. Run /radar share again to cancel.")
+		}
+		return nil
 	case "status":
 		state := radar.state
 		if state == "" {
@@ -130,6 +147,9 @@ func (m *model) runRadar(command string) tea.Cmd {
 			service = "initialized"
 		}
 		m.add("Radar", fmt.Sprintf("Service %s · %d registered repositories · %s\n%s", service, count, state, radarSummary(radar.progress)))
+		if radar.shareNext {
+			m.add("Radar", "Pin sharing is enabled for the next chat turn.")
+		}
 		return nil
 	case "pause", "cancel":
 		if radar.job != "index" || radar.stopping != "" {
@@ -139,6 +159,10 @@ func (m *model) runRadar(command string) tea.Cmd {
 		radar.stopping = action
 		radar.cancel()
 		m.add("Radar", "Stop requested. Waiting for the indexer to finish.")
+		return nil
+	}
+	if radar.sharing {
+		m.add("Radar", "Wait for the chat turn that is sharing pins to finish.")
 		return nil
 	}
 	if radar.cancel != nil {
@@ -309,14 +333,14 @@ func radarAction(ctx context.Context, service Radar, action, argument string, of
 		}
 		for _, ref := range page.References {
 			id := indexing.ResultID(ref)
-			match, err := service.Inspect(ctx, ref)
+			_, err := service.Inspect(ctx, ref)
 			if errors.Is(err, indexing.ErrStaleResult) {
-				fmt.Fprintf(&text, "%s  Stale pin. Use /radar unpin %s.\n", id[:12], id[:12])
+				fmt.Fprintf(&text, "%s  Stale pin (%s). Use /radar unpin %s.\n", radarSource(ref), err, id[:12])
 			} else if err != nil {
 				result.err = err
 				return
 			} else {
-				text.WriteString(radarExcerpt(match, false) + "\n")
+				text.WriteString(radarSource(ref) + " · Fresh, eligible to share\n")
 			}
 			result.refs[id] = ref
 		}
@@ -333,10 +357,58 @@ func radarAction(ctx context.Context, service Radar, action, argument string, of
 	case "pin", "unpin", "dismiss":
 		result.err = service.SetPreference(ctx, action, ref)
 		if result.err == nil {
-			result.text = map[string]string{"pin": "Result pinned.", "unpin": "Pin removed.", "dismiss": "Result dismissed."}[action]
+			result.text = map[string]string{"pin": "Result pinned locally. Use /radar share to include pins with the next prompt.", "unpin": "Pin removed.", "dismiss": "Result dismissed."}[action]
 		}
 	}
 	return
+}
+
+func radarSource(ref sidecar.Candidate) string {
+	return fmt.Sprintf("%.12s · repo %.12s · %s lines %d–%d", indexing.ResultID(ref), ref.RepositoryID, ref.Path, ref.StartLine, ref.EndLine)
+}
+
+func (m *model) continueWithRadar(ctx context.Context, history []llm.Message, message string, radar Radar) (llm.Response, []llm.Message, error) {
+	if radar == nil {
+		return m.runtime.Continue(ctx, history, message)
+	}
+	notice := func(text string) {
+		select {
+		case m.approval.events <- radarShareNotice(text):
+		case <-ctx.Done():
+		}
+	}
+	runtime, ok := m.runtime.(interface {
+		ContinueWithReference(context.Context, []llm.Message, string, string) (llm.Response, []llm.Message, error)
+	})
+	if !ok {
+		notice("Sharing is unavailable. Sending your message without pins.")
+		return m.runtime.Continue(ctx, history, message)
+	}
+	budget := m.settings.RadarContextBytes
+	if budget == 0 {
+		budget = app.DefaultRadarContextBytes
+	}
+	local, cancel := context.WithTimeout(ctx, 5*time.Second)
+	reference, report, err := app.PrepareRadarContext(local, radar, budget, m.settings.ExportProviderCredential)
+	cancel()
+	if ctx.Err() != nil {
+		return llm.Response{}, nil, ctx.Err()
+	}
+	if err != nil {
+		notice("Could not verify saved pins locally. Sending your message without pins.")
+		return m.runtime.Continue(ctx, history, message)
+	}
+	var text strings.Builder
+	fmt.Fprintf(&text, "Pins available %d · eligible %d · selected for provider %d · stale %d · invalid %d · duplicate %d · omitted by budget %d · %d/%d bytes",
+		report.Available, report.Eligible, len(report.Injected), report.Stale, report.Invalid, report.Duplicate, report.BudgetOmitted, report.BytesUsed, budget)
+	for _, ref := range report.Injected {
+		text.WriteString("\nSharing " + radarSource(ref))
+	}
+	for _, skip := range report.Skipped {
+		text.WriteString("\nSkipped " + radarSource(skip.Source) + " (" + skip.Reason + ")")
+	}
+	notice(text.String())
+	return runtime.ContinueWithReference(ctx, history, message, reference)
 }
 
 func radarExcerpt(match indexing.Match, full bool) string {

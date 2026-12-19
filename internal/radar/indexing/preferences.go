@@ -3,6 +3,7 @@ package indexing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -93,19 +94,22 @@ func (s *Service) Inspect(ctx context.Context, ref sidecar.Candidate) (Match, er
 		return Match{}, sidecar.ErrProtocol
 	}
 	body := bodies[0]
+	lines, reason := currentSourceLines(ctx, repos[ref.RepositoryID], ref)
+	if err := ctx.Err(); err != nil {
+		return Match{}, err
+	}
+	if reason != "" {
+		return Match{}, fmt.Errorf("%w: %s", ErrStaleResult, reason)
+	}
 	if body == nil {
-		return Match{}, ErrStaleResult
+		return Match{}, fmt.Errorf("%w: indexed chunk no longer available", ErrStaleResult)
 	}
 	if !utf8.ValidString(body.Content) || len(body.Content) == 0 || len(body.Content) > 448 ||
 		sum([]byte(body.Content)) != body.ContentHash {
 		return Match{}, sidecar.ErrProtocol
 	}
-	lines := liveLines(ctx, repos[ref.RepositoryID], ref)
-	if err := ctx.Err(); err != nil {
-		return Match{}, err
-	}
 	if !matchesSource(lines, ref, body.Content) {
-		return Match{}, ErrStaleResult
+		return Match{}, fmt.Errorf("%w: indexed excerpt no longer matches the source range", ErrStaleResult)
 	}
 	return Match{ref, body.Content}, nil
 }

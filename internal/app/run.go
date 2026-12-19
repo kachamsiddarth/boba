@@ -119,12 +119,17 @@ func (s *RunService) Run(ctx context.Context, message string) (llm.Response, err
 
 // Continue returns the completed turn for an interface that owns its history.
 func (s *RunService) Continue(ctx context.Context, history []llm.Message, message string) (llm.Response, []llm.Message, error) {
+	return s.ContinueWithReference(ctx, history, message, "")
+}
+
+// ContinueWithReference uses the same runtime and permissions as Continue.
+func (s *RunService) ContinueWithReference(ctx context.Context, history []llm.Message, message, reference string) (llm.Response, []llm.Message, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
 		return llm.Response{}, nil, errors.New("run service closed")
 	}
-	return s.agent.Continue(ctx, history, message)
+	return s.agent.ContinueWithReference(ctx, history, message, reference)
 }
 
 // ToolDefinitions lists definitions that are currently available for provider

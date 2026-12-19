@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"boba/internal/app"
+	"boba/internal/llm"
 	"boba/internal/radar/indexing"
 	"boba/internal/radar/sidecar"
+	"boba/internal/tools"
 )
 
 type testRadar struct {
@@ -96,6 +98,53 @@ func radarEvent(t *testing.T, m *model) {
 		m.Update(event)
 	case <-time.After(3 * time.Second):
 		t.Fatal("Radar worker did not respond")
+	}
+}
+
+type sharingRuntime struct{ references []string }
+
+func (r *sharingRuntime) Continue(ctx context.Context, history []llm.Message, message string) (llm.Response, []llm.Message, error) {
+	return r.ContinueWithReference(ctx, history, message, "")
+}
+
+func (r *sharingRuntime) ContinueWithReference(_ context.Context, _ []llm.Message, message, reference string) (llm.Response, []llm.Message, error) {
+	r.references = append(r.references, reference)
+	answer := llm.Message{Role: llm.RoleAssistant, Content: "Done"}
+	return llm.Response{Message: answer}, []llm.Message{{Role: llm.RoleUser, Content: message}, answer}, nil
+}
+
+func (*sharingRuntime) ToolAvailability() ([]tools.ToolAvailability, error) { return nil, nil }
+
+func TestRadarSharesOnlyOneExplicitTurn(t *testing.T) {
+	ref := sidecar.Candidate{Path: "notes.md", StartLine: 1, EndLine: 1}
+	backend := &testRadar{registered: []indexing.Repository{{ID: "repo"}},
+		radarResult: indexing.SearchResult{Matches: []indexing.Match{{Candidate: ref, Content: "private fixture excerpt"}}}}
+	runtime := &sharingRuntime{}
+	m := newModel(t.Context(), runtime, Settings{OpenRadar: func(context.Context) (Radar, error) {
+		return backend, nil
+	}}, NewApproval(time.Second), nil)
+	m.radar.service = backend
+	submit(m, "before sharing")
+	radarEvent(t, m)
+	submit(m, "/radar share")
+	if !m.radar.shareNext || !strings.Contains(m.entries[len(m.entries)-1].text, "configured LLM provider") {
+		t.Fatal("sharing was not armed with a privacy notice")
+	}
+	submit(m, "selected prompt")
+	radarEvent(t, m) // Privacy-safe selection summary, then completed turn.
+	if text := m.entries[len(m.entries)-1].text; !strings.Contains(text, "selected for provider 1") ||
+		!strings.Contains(text, "notes.md") || strings.Contains(text, "private fixture excerpt") {
+		t.Fatalf("invalid sharing notice: %s", text)
+	}
+	radarEvent(t, m)
+	submit(m, "/radar share")
+	submit(m, "/clear")
+	submit(m, "new conversation")
+	radarEvent(t, m)
+	m.worker.Wait()
+	if len(runtime.references) != 3 || runtime.references[0] != "" || runtime.references[2] != "" ||
+		!strings.Contains(runtime.references[1], "private fixture excerpt") {
+		t.Fatal("pin sharing escaped the selected turn")
 	}
 }
 
