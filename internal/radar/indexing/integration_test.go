@@ -70,12 +70,24 @@ func TestIndexWithLocalProviders(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, knowledge, index, repo = start()
+			path, lang := "docs/ocean.md", "markdown"
+			request := SearchRequest{Query: "a whale swims in the ocean", RepositoryIDs: []string{repo.ID},
+				Filter: sidecar.RetrievalFilter{Path: &path, Language: &lang}, Limit: 2}
+			matches, err := index.Search(ctx, request)
+			if err != nil || len(matches.Matches) != 2 || matches.Matches[0].RepositoryID != repo.ID ||
+				matches.Matches[0].Path != path || matches.Matches[0].Fingerprint != sum([]byte(ocean)) {
+				t.Fatalf("retrieval after restart: %+v %v", matches, err)
+			}
 			if progress, err := index.Run(ctx, nil); err != nil || progress.Unchanged != 2 || progress.FilesIndexed != 0 {
 				t.Fatalf("restart index %+v %v", progress, err)
 			}
 			if matches, err := knowledge.Search(ctx, repo.ID, "a whale swims in the ocean", 1, sidecar.Filter{}); err != nil || len(matches) != 1 ||
 				matches[0].Chunk.SourcePath != "docs/ocean.md" {
 				t.Fatalf("persistent vector search %v %v", matches, err)
+			}
+			writeFixture(t, root, path, "# Replaced content\n")
+			if stale, err := index.Search(ctx, request); err != nil || stale.StaleOmitted != 2 || len(stale.Matches) != 0 {
+				t.Fatalf("modified source was treated as current: %+v %v", stale, err)
 			}
 			if err := os.Remove(filepath.Join(root, "docs", "ocean.md")); err != nil {
 				t.Fatal(err)

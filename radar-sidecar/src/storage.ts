@@ -16,11 +16,48 @@ export interface ChunkInfo extends Omit<Chunk, "content"> {
 }
 export interface Filter { documentId?: string; repositoryId?: string; label?: string }
 type Row = ChunkInfo & { vector: Uint8Array };
+export interface RetrievalFilter { path?: string; language?: string; documentId?: string }
+export interface Candidate {
+  repositoryId: string; path: string; chunkId: string; fingerprint: string; language: string;
+  startLine: number; endLine: number; score: number;
+}
+export type CandidateKey = Pick<Candidate, "repositoryId" | "chunkId" | "fingerprint">;
+export const candidateCeiling = 24;
 const columns = "id, document_id AS documentId, repository_id AS repositoryId, source_path AS sourcePath, chunk_index AS [index], label, profile_id AS profileId, content_hash AS contentHash, created_at AS createdAt, updated_at AS updatedAt";
 const applicationID = 0x424f4252;
 const maxFile = 96 * 1024 * 1024;
 
-function dataPath(directory: string): string {
+function cosine(query: Buffer, vector: Uint8Array): number {
+  if (!(vector instanceof Uint8Array) || vector.byteLength !== query.byteLength) throw new KnowledgeError(-32106);
+  const values = Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength);
+  let score = 0, norm = 0;
+  for (let i = 0; i < query.length; i += 4) {
+    const value = values.readFloatLE(i);
+    score += query.readFloatLE(i) * value;
+    norm += value * value;
+  }
+  if (!Number.isFinite(score) || !Number.isFinite(norm) || Math.abs(norm - 1) > 0.0001) throw new KnowledgeError(-32106);
+  return Math.max(-1, Math.min(1, score));
+}
+
+function ascending(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function indexedSelection(repositories: string[], filter: RetrievalFilter) {
+  return {
+    sql: `
+      FROM chunks c JOIN indexed_files f ON f.collection=c.collection AND f.document_id=c.document_id
+      WHERE c.collection IN (${repositories.map(() => "?").join(",")})
+        AND (? IS NULL OR f.source_path=?) AND (? IS NULL OR f.language=?)
+        AND (? IS NULL OR f.document_id=?)
+    `,
+    args: [...repositories, filter.path ?? null, filter.path ?? null, filter.language ?? null, filter.language ?? null,
+      filter.documentId ?? null, filter.documentId ?? null],
+  };
+}
+
+function dataPath(directory: string, create = true): string {
   if (!isAbsolute(directory) || directory !== resolve(directory) || directory === parse(directory).root ||
     process.platform === "win32" && !/^[A-Za-z]:\\/.test(directory)) throw new KnowledgeError(-32106);
   let ancestor = directory;
@@ -39,7 +76,8 @@ function dataPath(directory: string): string {
     }
     if (dirname(parent) === parent) break;
   }
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (!create && ancestor !== directory) return join(directory, "radar.sqlite");
+  if (create) mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (realpathSync(directory) !== directory) throw new KnowledgeError(-32106);
   for (const suffix of ["", "-journal", "-wal", "-shm"]) {
     const file = join(directory, "radar.sqlite" + suffix);
@@ -109,6 +147,21 @@ export class Storage {
     db.exec("BEGIN IMMEDIATE");
     try { const result = run(db); db.exec("COMMIT"); return result; }
     catch (err) { db.exec("ROLLBACK"); throw err; }
+  }
+
+  private readIndexed<T>(empty: T, run: (db: DatabaseSync) => T): T {
+    const path = dataPath(this.directory, false);
+    if (!lstatSync(path, { throwIfNoEntry: false })) return empty;
+    const db = new DatabaseSync(path, {readOnly: true});
+    try {
+      db.exec("PRAGMA busy_timeout=1000; PRAGMA trusted_schema=OFF");
+      const app = db.prepare("PRAGMA application_id").get()?.application_id;
+      const version = db.prepare("PRAGMA user_version").get()?.user_version;
+      if (app !== applicationID || (version !== 1 && version !== 2 && version !== 3)) throw new KnowledgeError(-32106);
+      return version === 1 ? empty : run(db);
+    } finally {
+      db.close();
+    }
   }
 
   ensure(name: string, profile: Profile) {
@@ -269,20 +322,55 @@ export class Storage {
     for (const row of rows) {
       if (++scanned > 4096) throw new KnowledgeError(-32109);
       const { vector, ...chunk } = row as unknown as Row;
-      if (!(vector instanceof Uint8Array) || vector.byteLength !== query.byteLength) throw new KnowledgeError(-32106);
-      const values = Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength);
-      let score = 0;
-      let norm = 0;
-      for (let i = 0; i < query.length; i += 4) {
-        const value = values.readFloatLE(i);
-        score += query.readFloatLE(i)*value;
-        norm += value*value;
-      }
-      if (!Number.isFinite(score) || !Number.isFinite(norm) || Math.abs(norm-1)>0.0001) throw new KnowledgeError(-32106);
-      matches.push({ chunk, score: Math.max(-1,Math.min(1,score)) });
+      matches.push({ chunk, score: cosine(query, vector) });
       matches.sort((a,b) => b.score-a.score || (a.chunk.id < b.chunk.id ? -1 : 1));
       if (matches.length > limit) matches.pop();
     }
     return { matches };
+  }
+
+  hasIndexedCandidates(repositories: string[], filter: RetrievalFilter): boolean {
+    const {sql, args} = indexedSelection(repositories, filter);
+    return this.readIndexed(false, (db) => db.prepare(`SELECT 1 ${sql} LIMIT 1`).get(...args) !== undefined);
+  }
+
+  indexedCandidates(repositories: string[], profile: Profile, vector: string, filter: RetrievalFilter) {
+    const query = parseVector(vector);
+    const {sql, args} = indexedSelection(repositories, filter);
+    return this.readIndexed({ candidates: [] as Candidate[], candidateCeilingReached: false }, (db) => {
+      const rows = db.prepare(`
+        SELECT c.collection AS repositoryId, f.source_path AS path, c.id AS chunkId,
+          f.fingerprint, f.language, c.start_line AS startLine, c.end_line AS endLine, c.vector
+        ${sql} AND c.profile_id=? LIMIT 8193
+      `).iterate(...args, profile.id);
+      const candidates: Candidate[] = [];
+      let scanned = 0;
+      for (const row of rows) {
+        if (++scanned > 8192) throw new KnowledgeError(-32109);
+        const { vector, ...candidate } = row as unknown as Omit<Candidate,"score"> & { vector: Uint8Array };
+        candidates.push({ ...candidate, score: cosine(query, vector) });
+        candidates.sort((a,b) => b.score-a.score || ascending(a.repositoryId,b.repositoryId) ||
+          ascending(a.path,b.path) || a.startLine-b.startLine || a.endLine-b.endLine || ascending(a.chunkId,b.chunkId));
+        if (candidates.length > candidateCeiling) candidates.pop();
+      }
+      return { candidates, candidateCeilingReached: scanned >= candidateCeiling };
+    });
+  }
+
+  indexedBodies(keys: CandidateKey[]) {
+    type Body = {content: string; contentHash: string} | null;
+    return this.readIndexed({ bodies: keys.map((): Body => null) }, (db) => {
+      const statement = db.prepare(`
+        SELECT c.content, c.content_hash AS contentHash
+        FROM chunks c JOIN indexed_files f ON f.collection=c.collection AND f.document_id=c.document_id
+        WHERE c.collection=? AND c.id=? AND f.fingerprint=?
+      `);
+      return { bodies: keys.map(({repositoryId, chunkId, fingerprint}) => {
+        const row = statement.get(repositoryId, chunkId, fingerprint);
+        if (!row) return null;
+        if (typeof row.content !== "string" || typeof row.contentHash !== "string") throw new KnowledgeError(-32106);
+        return { content: row.content, contentHash: row.contentHash };
+      }) };
+    });
   }
 }

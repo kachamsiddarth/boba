@@ -14,7 +14,7 @@ import (
 
 var knowledgeMethods = [...]string{"knowledge.capabilities", "embedding.profile", "embedding.health", "embedding.documents", "embedding.query",
 	"storage.health", "storage.ensure", "storage.put", "storage.get", "storage.search", "storage.deleteDocument",
-	"index.ensure", "index.inventory", "index.replace", "index.remove", "index.spans"}
+	"index.ensure", "index.inventory", "index.replace", "index.remove", "index.spans", "index.rank", "index.bodies"}
 
 var ErrKnowledgeDisabled = errors.New("Radar knowledge engine has not been configured")
 

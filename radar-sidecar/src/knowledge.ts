@@ -5,18 +5,21 @@ import type { Profile, Provider } from "./embeddings.js";
 import { chunkerVersion, hash, maxFileBytes, splitSource } from "./chunks.js";
 import { fields, object } from "./protocol.js";
 import { Storage } from "./storage.js";
-import type { Chunk, ChunkInfo, Filter } from "./storage.js";
+import type { Candidate, CandidateKey, Chunk, ChunkInfo, Filter } from "./storage.js";
 export { KnowledgeError };
 
 export const knowledgeMethods = ["knowledge.capabilities","embedding.profile","embedding.health",
   "embedding.documents","embedding.query","storage.health","storage.ensure","storage.put","storage.get",
-  "storage.search","storage.deleteDocument","index.ensure","index.inventory","index.replace","index.remove","index.spans"] as const;
+  "storage.search","storage.deleteDocument","index.ensure","index.inventory","index.replace","index.remove","index.spans",
+  "index.rank","index.bodies"] as const;
 export type KnowledgeMethod = typeof knowledgeMethods[number];
 export type KnowledgeResult = { providers: string[]; active: string; dimensions: number; maxBatch: number } |
   { profile: Profile; vectors?: string[] } | { status: "ok" } | { chunk: ChunkInfo } |
   { matches: { chunk: ChunkInfo; score: number }[] } | { deleted: number } |
   { files: Record<string, unknown>[] } | { chunks: number } |
-  { repositoryId: string; sourcePath: string; language: string; spans: Record<string, unknown>[] };
+  { repositoryId: string; sourcePath: string; language: string; spans: Record<string, unknown>[] } |
+  { candidates: Candidate[]; candidateCeilingReached: boolean } |
+  { bodies: ({content: string; contentHash: string} | null)[] };
 
 class InvalidParams extends Error {}
 export function isInvalidParams(err: unknown): boolean { return err instanceof InvalidParams; }
@@ -143,6 +146,34 @@ export class Knowledge {
       case "storage.health":
         validate(fields(params));
         return store(() => this.storage.health());
+      case "index.rank": {
+        const { repositories, query, filters } = params;
+        validate(fields(params,"repositories","query","filters") && text(query) && Array.isArray(repositories) &&
+          repositories.length > 0 && repositories.length <= 32 && repositories.every((value) => digest(value)) &&
+          new Set(repositories).size === repositories.length && object(filters) &&
+          Object.keys(filters).every((key) => ["path","language","documentId"].includes(key)));
+        const {path, language, documentId} = filters;
+        validate((path === undefined || sourcePath(path)) &&
+          (language === undefined || language === "go" || language === "markdown" || language === "text") &&
+          (documentId === undefined || digest(documentId)));
+        signal.throwIfAborted();
+        const selection = {path,language,documentId};
+        if (!store(() => this.storage.hasIndexedCandidates(repositories,selection))) {
+          return {candidates: [], candidateCeilingReached: false};
+        }
+        const embedded = await this.engine.embed([query],true,signal);
+        signal.throwIfAborted();
+        return store(() => this.storage.indexedCandidates(repositories,indexedProfile(embedded.profile),
+          embedded.vectors[0], selection));
+      }
+      case "index.bodies": {
+        const {keys} = params;
+        validate(fields(params,"keys") && Array.isArray(keys) && keys.length > 0 && keys.length <= 6 &&
+          keys.every((key) => object(key) && fields(key,"repositoryId","chunkId","fingerprint") &&
+            digest(key.repositoryId) && digest(key.chunkId) && digest(key.fingerprint)));
+        signal.throwIfAborted();
+        return store(() => this.storage.indexedBodies(keys as CandidateKey[]));
+      }
     }
     const name = params.collection;
     validate(id(name));

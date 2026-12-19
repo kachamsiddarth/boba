@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { Knowledge, isInvalidParams } from "../dist/knowledge.js";
 import { Ollama, Transformers, prefix, profile, parseVector } from "../dist/embeddings.js";
 import { Storage } from "../dist/storage.js";
+import { hash } from "../dist/chunks.js";
 
 const code = (number) => (error) => error?.code === number;
 const vector = (axis) => Array.from({ length: 768 }, (_, index) => Number(index === axis));
@@ -20,6 +21,97 @@ const config = (dataDir, extra = {}) => ({ provider: "ollama", dataDir, modelDir
 const entry = (id, axis) => ({ id, index: axis, documentId: id, repositoryId: "repo",
   sourcePath: "fixture.txt", content: id, label: id });
 
+test("indexed retrieval ranks repositories with one query embedding and preserves provenance", async (t) => {
+  const path = temporary(t);
+  const peer = await fixture(t);
+  const active = profile("ollama","nomic-embed-text:latest","a".repeat(64),1);
+  const generation = "A".repeat(26);
+  const [first,second] = [hash("one"),hash("two")].sort();
+  const absent = join(path,"uninitialized");
+  assert.deepEqual(new Storage(absent).indexedCandidates([first],active,wire(2),{}).candidates,[]);
+  assert.equal(existsSync(absent),false);
+  const store = new Storage(path);
+  t.after(() => store.close());
+  for (const repo of [first,second]) store.ensureIndex(repo,active,generation);
+  const put = (repo, file, language, axis, line = 1) => {
+    const content = file + "\n";
+    const doc = hash(file);
+    store.replaceFile(repo,active,doc,"",hash(content),file,language,
+      [{content,startLine:line,endLine:line}],[wire(axis)],generation);
+  };
+  put(second,"sea.md","markdown",2,4);
+  put(first,"sea.md","markdown",2);
+  put(first,"land.go","go",1);
+  const engine = new Knowledge(config(path,{ollamaEndpoint:peer.endpoint}));
+  t.after(() => engine.close());
+  const signal = new AbortController().signal;
+  const rank = (filters = {}, repositories = [second,first]) =>
+    engine.call("index.rank",{repositories,query:"whale",filters},signal);
+  const result = await rank();
+  assert.equal(peer.received.length,1);
+  assert.deepEqual(peer.received[0].input,["search_query: whale"]);
+  assert.deepEqual(result.candidates.map((c) => [c.repositoryId,c.path,c.score,c.startLine,c.endLine]),
+    [[first,"sea.md",1,1,1],[second,"sea.md",1,4,4],[first,"land.go",0,1,1]]);
+  assert.equal(result.candidateCeilingReached,false);
+  assert.equal((await rank({path:"sea.md",language:"markdown",documentId:hash("sea.md")},[second])).candidates.length,1);
+  assert.deepEqual((await rank({language:"markdown",path:"land.go"})).candidates,[]);
+  await assert.rejects(() => rank({path:"../sea.md"}),isInvalidParams);
+  await assert.rejects(() => rank({},[second,second]),isInvalidParams);
+
+  const {repositoryId,chunkId,fingerprint} = result.candidates[0];
+  const key = {repositoryId,chunkId,fingerprint};
+  const request = (keys) => engine.call("index.bodies",{keys},signal);
+  assert.deepEqual((await request([key])).bodies,[{content:"sea.md\n",contentHash:hash("sea.md\n")}]);
+  store.removeFile(first,active,hash("sea.md"),fingerprint,generation,() => {});
+  assert.deepEqual((await request([key])).bodies,[null]);
+  for (let n=0; n<28; n++) put(first,"file"+n+".md","markdown",2);
+  const capped = await rank();
+  assert.equal(capped.candidates.length,24);
+  assert.equal(capped.candidateCeilingReached,true);
+  peer.rotate();
+  assert.deepEqual((await rank()).candidates,[]);
+  store.close();
+  engine.close();
+});
+
+test("indexed retrieval skips the provider when repository or metadata filters match no chunks", async (t) => {
+  const path = temporary(t);
+  const peer = await fixture(t);
+  peer.mode("runner unavailable");
+  const store = new Storage(path);
+  const engine = new Knowledge(config(path,{ollamaEndpoint:peer.endpoint}));
+  const active = profile("ollama","nomic-embed-text:latest","a".repeat(64),1);
+  const generation = "A".repeat(26);
+  const repository = hash("checkout"), emptyRepository = hash("empty checkout");
+  const document = hash("sea.md"), content = "A whale swims.\n";
+  const signal = new AbortController().signal;
+  const rank = (repositories = [repository], filters = {}) =>
+    engine.call("index.rank",{repositories,query:"whale",filters},signal);
+  const empty = {candidates: [], candidateCeilingReached: false};
+  try {
+    assert.deepEqual(await rank(),empty);
+    assert.equal(existsSync(join(path,"radar.sqlite")),false);
+    store.ensureIndex(repository,active,generation);
+    store.ensureIndex(emptyRepository,active,generation);
+    assert.deepEqual(await rank(),empty);
+    assert.deepEqual(peer.requests,[]);
+
+    store.replaceFile(repository,active,document,"",hash(content),"sea.md","markdown",
+      [{content,startLine:1,endLine:1}],[wire(2)],generation);
+    assert.deepEqual(await rank([emptyRepository]),empty);
+    assert.deepEqual(await rank([repository],{path:"other.md"}),empty);
+    assert.deepEqual(await rank([repository],{language:"go"}),empty);
+    assert.deepEqual(await rank([repository],{documentId:hash("other.md")}),empty);
+    assert.deepEqual(peer.requests,[]);
+
+    await assert.rejects(() => rank([repository],{path:"sea.md",language:"markdown",documentId:document}),code(-32112));
+    assert.deepEqual(peer.requests,["/api/tags","/api/embed"]);
+  } finally {
+    engine.close();
+    store.close();
+  }
+});
+
 function temporary(t) {
   const path = mkdtempSync(join(tmpdir(), "boba-radar-"));
   t.after(() => rmSync(path, { recursive: true, force: true }));
@@ -30,7 +122,9 @@ async function fixture(t) {
   let digest = "a".repeat(64);
   let mode = "valid";
   const received = [];
+  const requests = [];
   const server = createServer(async (req, res) => {
+    requests.push(req.url);
     if (req.url === "/api/tags") {
       res.end(JSON.stringify({ models: mode === "missing" ? [] :
         [{ name: "nomic-embed-text:latest", digest, details: { format: "gguf" } }] }));
@@ -42,6 +136,7 @@ async function fixture(t) {
         received.push(body);
         if (mode === "stall") return;
         if (mode === "runner error") { res.writeHead(500).end("private runner diagnostic"); return; }
+        if (mode === "runner unavailable") { res.writeHead(503).end(); return; }
         res.end(JSON.stringify({ model:body.model, embeddings:body.input.map((item) =>
           mode === "broken" ? [1,2] : vector(item.includes("whale") ? 2 : 1)) }));
       } catch { res.destroy(); }
@@ -50,7 +145,7 @@ async function fixture(t) {
   await once(server, "listening");
   t.after(() => { server.closeAllConnections(); server.close(); });
   return {
-    endpoint:"http://127.0.0.1:"+server.address().port, received,
+    endpoint:"http://127.0.0.1:"+server.address().port, received, requests,
     mode(value) { mode = value; }, rotate() { digest = "b".repeat(64); },
   };
 }
