@@ -42,6 +42,7 @@ type Application struct {
 	githubTransport   http.RoundTripper
 	customStore       customtools.Store
 	radarSidecar      *sidecar.Manager
+	radarEvents       config.Radar
 }
 
 type Option func(*Application)
@@ -127,7 +128,7 @@ func New(cfg config.Config, logOutput io.Writer, options ...Option) (*Applicatio
 	if cfg.Permissions == nil {
 		effectivePolicy = customApprovalPolicy{policy}
 	}
-	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: effectivePolicy, selector: selector, githubConfig: cfg.Integrations.GitHub, customStore: store}
+	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: effectivePolicy, selector: selector, githubConfig: cfg.Integrations.GitHub, customStore: store, radarEvents: cfg.Radar}
 	for _, option := range options {
 		option(a)
 	}
@@ -195,6 +196,7 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 	service.githubTools = integrationToolNames(registry)
 	service.custom = custom
 	service.customStore = a.customStore
+	service.radarEvents = a.radarEvents
 	return service, nil
 }
 
@@ -225,7 +227,9 @@ func (a *Application) ManageTools(ctx context.Context, action string, args []str
 	if err != nil {
 		return err
 	}
-	return customtools.Manage(ctx, a.customStore, registry.Definitions(), action, args, out, prompt)
+	return recordRadarBuild(ctx, a.radarEvents, action, args, out, func() error {
+		return customtools.Manage(ctx, a.customStore, registry.Definitions(), action, args, out, prompt)
+	})
 }
 
 // CustomToolServers returns the registered server configuration for management views.
@@ -245,7 +249,9 @@ func (s *RunService) ManageTools(ctx context.Context, action string, args []stri
 			builtins = append(builtins, d)
 		}
 	}
-	return customtools.Manage(ctx, s.customStore, builtins, action, args, out, prompt)
+	return recordRadarBuild(ctx, s.radarEvents, action, args, out, func() error {
+		return customtools.Manage(ctx, s.customStore, builtins, action, args, out, prompt)
+	})
 }
 
 type customApprovalPolicy struct{ base permissions.PolicyEngine }

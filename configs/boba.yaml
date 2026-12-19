@@ -47,3 +47,8 @@ permissions:
 #   github:
 #     enabled: true
 #     credential_profile: default
+# Radar persistent engineering event intelligence
+radar:
+  events_enabled: true
+  repository_roots:
+    - 'D:\Projects\boba'

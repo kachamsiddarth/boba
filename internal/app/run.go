@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"boba/internal/agent"
+	"boba/internal/config"
 	"boba/internal/contextusage"
 	"boba/internal/customtools"
 	"boba/internal/integrations"
@@ -26,6 +27,7 @@ type RunService struct {
 	githubTools  []string
 	custom       *customtools.Group
 	customStore  customtools.Store
+	radarEvents  config.Radar
 	registry     *tools.Registry
 	policy       permissions.PolicyEngine
 }

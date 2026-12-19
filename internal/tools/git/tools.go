@@ -32,6 +32,14 @@ func (q query) Execute(ctx context.Context, raw json.RawMessage) (string, error)
 
 // NewTools resolves Git once and builds the fixed read-only queries.
 func NewTools(root *workspace.Root) ([]tools.Tool, error) {
+	r, err := newRunner(root)
+	if err != nil {
+		return nil, err
+	}
+	return makeTools(r), nil
+}
+
+func newRunner(root *workspace.Root) (*runner, error) {
 	name := "git"
 	if runtime.GOOS == "windows" {
 		name = "git.exe"
@@ -40,7 +48,7 @@ func NewTools(root *workspace.Root) ([]tools.Tool, error) {
 	if err != nil || !filepath.IsAbs(executable) {
 		return nil, errors.New("Git tools require a trusted Git executable on PATH")
 	}
-	return makeTools(&runner{root: root, executable: executable, timeout: defaultTimeout}), nil
+	return &runner{root: root, executable: executable, timeout: defaultTimeout}, nil
 }
 
 func makeTools(r *runner) []tools.Tool {

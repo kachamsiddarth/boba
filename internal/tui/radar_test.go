@@ -101,6 +101,25 @@ func radarEvent(t *testing.T, m *model) {
 	}
 }
 
+func TestRadarEventsAreIndependentOfVectorSidecar(t *testing.T) {
+	m := newModel(t.Context(), nil, Settings{RadarEvents: func(_ context.Context, args []string) (string, error) {
+		if strings.Join(args, " ") != "status" {
+			return "", errors.New("unexpected event action")
+		}
+		return "fixture heartbeat", nil
+	}}, NewApproval(time.Second), nil)
+	submit(m, "/radar monitor status")
+	radarEvent(t, m)
+	m.worker.Wait()
+	if text := m.entries[len(m.entries)-1].text; text != "fixture heartbeat" {
+		t.Fatal(text)
+	}
+	submit(m, "/radar repos")
+	if text := m.entries[len(m.entries)-1].text; !strings.Contains(text, "Disabled") {
+		t.Fatal(text)
+	}
+}
+
 type sharingRuntime struct{ references []string }
 
 func (r *sharingRuntime) Continue(ctx context.Context, history []llm.Message, message string) (llm.Response, []llm.Message, error) {

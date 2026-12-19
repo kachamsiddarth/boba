@@ -23,6 +23,7 @@ type Config struct {
 	Storage      Storage             `yaml:"storage,omitempty"`
 	Context      *Context            `yaml:"-"`
 	Integrations Integrations        `yaml:"-"`
+	Radar        Radar               `yaml:"radar,omitempty"`
 }
 
 // Workspace controls explicit access to local project data.
@@ -118,7 +119,7 @@ type Logging struct {
 }
 
 func Default() Config {
-	return Config{Logging: Logging{Level: "info"}, Integrations: defaultIntegrations()}
+	return Config{Logging: Logging{Level: "info"}, Integrations: defaultIntegrations(), Radar: defaultRadar()}
 }
 
 // Load uses flag > environment > explicit YAML file > defaults precedence.
@@ -196,6 +197,9 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 }
 
 func (c Config) Validate() error {
+	if err := c.Radar.validate(); err != nil {
+		return err
+	}
 	if err := c.Integrations.GitHub.validate(); err != nil {
 		return err
 	}

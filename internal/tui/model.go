@@ -34,6 +34,7 @@ type Settings struct {
 	ContextWindowTokens, ContextBudget, ContextReserve int
 	OpenBrowser                                        func(context.Context, string) error
 	OpenRadar                                          func(context.Context) (Radar, error)
+	RadarEvents                                        func(context.Context, []string) (string, error)
 	RadarSetupError                                    error
 	RadarContextBytes                                  int
 	// ExportProviderCredential is only used to redact the configured provider key.
@@ -252,6 +253,9 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.waitEvent()
 	case radarShareNotice:
 		m.add("Radar", string(event))
+		return m, m.waitEvent()
+	case radarEventNotice:
+		m.add("Radar events", string(event))
 		return m, m.waitEvent()
 	case contextChanged:
 		m.refreshContext()

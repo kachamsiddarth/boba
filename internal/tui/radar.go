@@ -32,7 +32,10 @@ const radarHelp = "/radar status · /radar repos · /radar register <repository-
 	"/radar search <query> · /radar inspect <id> · /radar pins [offset]\n" +
 	"/radar pin <id> · /radar unpin <id> · /radar dismiss <id>\n" +
 	"/radar refresh · /radar pause · /radar resume · /radar cancel\n" +
-	"/radar share   Share pins with the model on the next chat turn"
+	"/radar share   Share pins with the model on the next chat turn\n" +
+	"/radar events [repository-id|all] [before-id] · /radar findings [state] [after-id]\n" +
+	"/radar finding <id> · /radar resolve <id> · /radar dismiss-finding <id>\n" +
+	"/radar monitor <repos|start|stop|status|health|pause|resume|git-on|git-off|execution-on|execution-off>"
 
 type radarState struct {
 	service              Radar
@@ -45,6 +48,7 @@ type radarState struct {
 
 type radarProgress struct{ progress indexing.Progress }
 type radarShareNotice string
+type radarEventNotice string
 type radarDone struct {
 	service      Radar
 	text         string
@@ -66,6 +70,17 @@ func (m *model) runRadar(command string) tea.Cmd {
 	action, argument := "help", ""
 	if len(args) > 0 {
 		action = strings.ToLower(args[0])
+	}
+	switch action {
+	case "events", "findings", "finding", "resolve", "dismiss-finding", "monitor":
+		if action == "monitor" {
+			args = args[1:]
+		} else if action == "dismiss-finding" {
+			args[0] = "dismiss"
+		} else {
+			args[0] = action
+		}
+		return m.runRadarEvents(args)
 	}
 	if action == "search" && len(args) > 1 {
 		// Preserve the natural-language query after the command token.
@@ -214,6 +229,38 @@ func (m *model) runRadar(command string) tea.Cmd {
 		}
 		select {
 		case m.approval.events <- result:
+		case <-m.ctx.Done():
+		}
+	})
+	return nil
+}
+
+func (m *model) runRadarEvents(args []string) tea.Cmd {
+	if m.settings.RadarEvents == nil {
+		m.add("Radar events", "Disabled. Configure radar.events_enabled and checkout roots.")
+		return nil
+	}
+	if len(args) == 0 {
+		m.add("Radar events", radarHelp)
+		return nil
+	}
+	// Restrict the shared command surface to local event/monitor operations.
+	switch args[0] {
+	case "repos", "start", "stop", "status", "health", "pause", "resume", "git-on", "git-off", "execution-on", "execution-off", "events", "findings", "finding", "resolve", "dismiss":
+	default:
+		m.add("Radar events", radarHelp)
+		return nil
+	}
+	run := m.settings.RadarEvents
+	m.worker.Go(func() {
+		ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
+		defer cancel()
+		text, err := run(ctx, args)
+		if err != nil {
+			text = err.Error()
+		}
+		select {
+		case m.approval.events <- radarEventNotice(text):
 		case <-m.ctx.Done():
 		}
 	})
