@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	"boba/internal/radar/sidecar"
 )
@@ -22,12 +21,17 @@ type Backend interface {
 	RemoveFile(context.Context, string, string, string, sidecar.IndexedFile, []sidecar.PruneObservation) error
 }
 
+type progressiveBackend interface {
+	ReplaceFileWithProgress(context.Context, string, string, sidecar.IndexFile, func(done, total int)) error
+}
+
 var ErrPartial = errors.New("Radar indexed only part of the requested repositories")
 
 type Progress struct {
 	State                                                                                                   string
 	Repositories, RepositoriesScanned, FilesDiscovered, FilesIndexed, Unchanged, Skipped, Removed, Failures int
 	RepositoryID, Path, ErrorCode                                                                           string
+	FileChunksDone, FileChunksTotal                                                                         int
 }
 
 func (s *Service) Status() Progress {
@@ -59,8 +63,6 @@ func (s *Service) Run(ctx context.Context, notify func(Progress)) (result Progre
 	}
 	s.mu.Unlock()
 	sort.Slice(repos, func(i, j int) bool { return repos[i].Path < repos[j].Path })
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
 	result = Progress{State: "running", Repositories: len(repos)}
 	publish := func() {
 		s.mu.Lock()
@@ -117,6 +119,10 @@ func errorCode(err error) string {
 		return "limit_reached"
 	case errors.Is(err, ErrScan), errors.Is(err, ErrRoot):
 		return "unsafe_or_incomplete_scan"
+	case errors.Is(err, sidecar.ErrIndexStalled):
+		return "file_indexing_stalled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "sidecar_request_timed_out"
 	case errors.As(err, &remote):
 		switch remote.Code {
 		case -32105:
@@ -125,6 +131,10 @@ func errorCode(err error) string {
 			return "concurrent_change"
 		case -32109:
 			return "storage_limit"
+		case -32110:
+			return "embedding_timed_out"
+		case -32101, -32102, -32103, -32104, -32111, -32112:
+			return remote.Error()
 		default:
 			return "sidecar_operation_failed"
 		}
@@ -248,12 +258,27 @@ func (s *Service) index(ctx context.Context, repo checkout, progress *Progress, 
 		if lang == "go" {
 			file.Boundaries = goBoundaries(data)
 		}
-		if err := s.backend.ReplaceFile(ctx, repo.ID, generation, file); err != nil {
+		var replaceErr error
+		if backend, ok := s.backend.(progressiveBackend); ok {
+			replaceErr = backend.ReplaceFileWithProgress(ctx, repo.ID, generation, file, func(done, total int) {
+				progress.FileChunksDone, progress.FileChunksTotal = done, total
+				publish()
+			})
+		} else {
+			replaceErr = s.backend.ReplaceFile(ctx, repo.ID, generation, file)
+		}
+		progress.FileChunksDone, progress.FileChunksTotal = 0, 0
+		if replaceErr != nil {
 			if ctx.Err() != nil {
 				return false, ctx.Err()
 			}
+			if errors.Is(replaceErr, sidecar.ErrIndexStalled) || errors.Is(replaceErr, context.DeadlineExceeded) ||
+				errors.Is(replaceErr, sidecar.ErrExited) || errors.Is(replaceErr, sidecar.ErrClosed) ||
+				errors.Is(replaceErr, sidecar.ErrProtocol) || errors.Is(replaceErr, sidecar.ErrRestartLimit) {
+				return false, replaceErr
+			}
 			progress.Failures++
-			progress.ErrorCode = errorCode(err)
+			progress.ErrorCode = errorCode(replaceErr)
 			return false, nil
 		}
 		progress.FilesIndexed++

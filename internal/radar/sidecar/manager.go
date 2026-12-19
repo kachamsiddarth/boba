@@ -147,7 +147,7 @@ func (m *Manager) ready(ctx context.Context) (*process, error) {
 			m.readyAt = time.Now()
 		}
 		m.retryAt = time.Now().Add(m.cfg.Restart.Backoff)
-		return nil, errors.Join(ErrStartup, err)
+		return nil, errors.Join(ErrStartup, ErrHandshake, err)
 	}
 	m.child, m.readyAt = p, time.Now()
 	return p, nil

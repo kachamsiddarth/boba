@@ -91,3 +91,38 @@ test("upgrading a version-one database preserves its Phase 2 vectors", () => {
     rmSync(path, { recursive: true, force: true });
   }
 });
+
+test("Radar pins and dismissals persist without changing indexed content", () => {
+  const path = mkdtempSync(join(tmpdir(),"boba-radar-prefs-"));
+  const profileForIndex = profile("ollama","model","a".repeat(64),1);
+  const repo = hash("checkout"), doc = hash("source.md"), chunkId = hash(doc+":0");
+  const generation = "A".repeat(26), content = "hello\n", fingerprint = hash(content);
+  const ref = {repositoryId:repo,chunkId,fingerprint,path:"source.md",language:"markdown",startLine:1,endLine:1,score:0.8};
+  const blob = Buffer.alloc(3072);
+  blob.writeFloatLE(1);
+  const vector = blob.toString("base64");
+  const first = new Storage(path), second = new Storage(path), third = new Storage(path);
+  try {
+    first.ensureIndex(repo,profileForIndex,generation);
+    first.replaceFile(repo,profileForIndex,doc,"",fingerprint,ref.path,ref.language,
+      [{content,startLine:1,endLine:1}],[vector],generation);
+    first.setPreference("pin",ref);
+    first.setPreference("pin",ref);
+    first.close();
+    assert.deepEqual(second.pins([repo],0),{references:[ref],more:false});
+    assert.deepEqual(second.repositoryStats([repo]).repositories.map(({repositoryId,files}) => [repositoryId,files]),[[repo,1]]);
+    second.setPreference("unpin",ref);
+    second.close();
+    assert.deepEqual(third.pins([repo],0).references,[]);
+    assert.equal(third.indexedCandidates([repo],profileForIndex,vector,{omitDismissed:true}).candidates.length,1);
+    third.setPreference("dismiss",ref);
+    third.close();
+    assert.equal(first.hasIndexedCandidates([repo],{omitDismissed:true}),false);
+    assert.equal(first.indexedCandidates([repo],profileForIndex,vector,{omitDismissed:true}).candidates.length,0);
+    assert.equal(first.indexedCandidates([repo],profileForIndex,vector,{}).candidates.length,1);
+    assert.equal(first.indexedBodies([ref]).bodies[0].content,content);
+  } finally {
+    first.close(); second.close(); third.close();
+    rmSync(path,{recursive:true,force:true});
+  }
+});

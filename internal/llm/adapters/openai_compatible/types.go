@@ -34,10 +34,11 @@ type chatTool struct {
 }
 
 type chatRequest struct {
-	Model      string        `json:"model"`
-	Messages   []chatMessage `json:"messages"`
-	Tools      []chatTool    `json:"tools,omitempty"`
-	ToolChoice string        `json:"tool_choice,omitempty"`
+	Model             string        `json:"model"`
+	Messages          []chatMessage `json:"messages"`
+	Tools             []chatTool    `json:"tools,omitempty"`
+	ToolChoice        string        `json:"tool_choice,omitempty"`
+	ParallelToolCalls *bool         `json:"parallel_tool_calls,omitempty"`
 }
 
 func encodeMessage(message llm.Message) (chatMessage, error) {
@@ -62,6 +63,9 @@ func encodeMessage(message llm.Message) (chatMessage, error) {
 		return chatMessage{}, invalid("message content is required")
 	}
 	for _, call := range message.ToolCalls {
+		if !llm.ValidToolArguments(call.Arguments) {
+			return chatMessage{}, invalid("assistant tool arguments must be a JSON object")
+		}
 		arguments := string(call.Arguments)
 		entry := chatToolCall{ID: call.ID, Type: "function"}
 		entry.Function.Name = call.Name

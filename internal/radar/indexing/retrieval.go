@@ -171,15 +171,7 @@ func (s *Service) Search(ctx context.Context, request SearchRequest) (SearchResu
 			lines = liveLines(ctx, repos[c.RepositoryID], c)
 			current[key] = lines
 		}
-		if c.EndLine > len(lines) {
-			result.StaleOmitted++
-			continue
-		}
-		source := strings.Join(lines[c.StartLine-1:c.EndLine], "\n")
-		if c.EndLine < len(lines) {
-			source += "\n"
-		}
-		if !strings.Contains(source, body.Content) {
+		if !matchesSource(lines, c, body.Content) {
 			result.StaleOmitted++
 			continue
 		}
@@ -190,6 +182,17 @@ func (s *Service) Search(ctx context.Context, request SearchRequest) (SearchResu
 	}
 	result.selectMatches(fresh, request)
 	return result, nil
+}
+
+func matchesSource(lines []string, candidate sidecar.Candidate, content string) bool {
+	if candidate.EndLine > len(lines) {
+		return false
+	}
+	source := strings.Join(lines[candidate.StartLine-1:candidate.EndLine], "\n")
+	if candidate.EndLine < len(lines) {
+		source += "\n"
+	}
+	return strings.Contains(source, content)
 }
 
 func liveLines(ctx context.Context, repo checkout, c sidecar.Candidate) []string {

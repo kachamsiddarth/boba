@@ -33,6 +33,8 @@ type Settings struct {
 	ContextEnabled                                     bool
 	ContextWindowTokens, ContextBudget, ContextReserve int
 	OpenBrowser                                        func(context.Context, string) error
+	OpenRadar                                          func(context.Context) (Radar, error)
+	RadarSetupError                                    error
 	// ExportProviderCredential is only used to redact the configured provider key.
 	ExportProviderCredential string
 }
@@ -131,6 +133,7 @@ type model struct {
 	exporting       bool
 	contextPanel    contextPanel
 	contextFeed     contextFeed
+	radar           radarState
 }
 
 func newModel(ctx context.Context, runtime Runtime, settings Settings, approval *Approval, startupErr error) *model {
@@ -231,6 +234,12 @@ func (m *model) start(message string) {
 
 func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 	switch event := event.(type) {
+	case radarProgress:
+		m.radar.progress = event.progress
+		return m, m.waitEvent()
+	case radarDone:
+		m.finishRadar(event)
+		return m, m.waitEvent()
 	case contextChanged:
 		m.refreshContext()
 		return m, m.waitContext()
@@ -473,6 +482,11 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 		if message == "" {
 			return nil
 		}
+		if isRadarCommand(message) {
+			m.input, m.cursor = nil, 0
+			m.resetSelection()
+			return m.slash(message)
+		}
 		if strings.HasPrefix(message, "/") && !strings.Contains(message, "\n") {
 			if isSlashCommand(message) || strings.HasPrefix(strings.ToLower(message), "/tools ") || strings.HasPrefix(strings.ToLower(message), "/github ") {
 				m.input, m.cursor = nil, 0
@@ -556,12 +570,23 @@ func (m *model) status() string {
 		return "Unavailable"
 	case m.activity != "":
 		return m.activity
+	case m.radar.job == "index":
+		if m.radar.stopping != "" {
+			return "Radar stopping"
+		}
+		if p := m.radar.progress; p.FileChunksTotal > 0 {
+			return fmt.Sprintf("Radar · %d indexed · %d/%d chunks", p.FilesIndexed, p.FileChunksDone, p.FileChunksTotal)
+		}
+		return fmt.Sprintf("Radar · %d indexed", m.radar.progress.FilesIndexed)
 	default:
 		return "Ready"
 	}
 }
 
 func (m *model) slash(command string) tea.Cmd {
+	if isRadarCommand(command) {
+		return m.runRadar(command)
+	}
 	if fields := strings.Fields(command); len(fields) > 0 && strings.EqualFold(fields[0], "/github") {
 		return m.runGitHub(fields[1:])
 	}

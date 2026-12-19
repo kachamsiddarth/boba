@@ -13,6 +13,7 @@ const documentPrefix = "search_document:";
 const queryPrefix = "search_query:";
 
 export const messages = {
+  [-32002]: "Knowledge engine busy",
   [-32100]: "Knowledge engine unavailable",
   [-32101]: "Local Ollama unavailable",
   [-32102]: "Ollama model missing. Run ollama pull nomic-embed-text explicitly",

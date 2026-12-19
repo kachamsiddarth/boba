@@ -35,6 +35,17 @@ type Repository struct {
 	ID, Path string
 }
 
+func (s *Service) Repositories() []Repository {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := make([]Repository, 0, len(s.registered))
+	for _, repo := range s.registered {
+		result = append(result, repo.Repository)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Path < result[j].Path })
+	return result
+}
+
 type checkout struct {
 	Repository
 	root *workspace.Root

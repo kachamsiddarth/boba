@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -49,15 +50,15 @@ func launch(command Command, timeout time.Duration, logger *slog.Logger) (*proce
 		var err error
 		pipes[i], pipes[i+1], err = os.Pipe()
 		if err != nil {
-			return nil, ErrStartup
+			return nil, errors.Join(ErrStartup, ErrLaunch, err)
 		}
 	}
 	cmd := exec.Command(command.executable, command.args...)
 	cmd.Dir = filepath.Dir(command.entry)
 	cmd.Env = childEnvironment()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = pipes[0], pipes[3], pipes[5]
-	if cmd.Start() != nil {
-		return nil, ErrStartup
+	if err := cmd.Start(); err != nil {
+		return nil, errors.Join(ErrStartup, ErrLaunch, err)
 	}
 	p := &process{cmd: cmd, in: pipes[1], out: pipes[2], stderr: pipes[4], timeout: timeout,
 		send: make(chan outgoing, 2*maxPending), done: make(chan struct{}), reaped: make(chan struct{}),

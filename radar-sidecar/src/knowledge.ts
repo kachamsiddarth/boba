@@ -10,8 +10,9 @@ export { KnowledgeError };
 
 export const knowledgeMethods = ["knowledge.capabilities","embedding.profile","embedding.health",
   "embedding.documents","embedding.query","storage.health","storage.ensure","storage.put","storage.get",
-  "storage.search","storage.deleteDocument","index.ensure","index.inventory","index.replace","index.remove","index.spans",
-  "index.rank","index.bodies"] as const;
+  "storage.search","storage.deleteDocument","index.ensure","index.inventory","index.remove","index.spans",
+  "index.rank","index.bodies","index.preference","index.pins","index.repos",
+  "index.start","index.status","index.cancel"] as const;
 export type KnowledgeMethod = typeof knowledgeMethods[number];
 export type KnowledgeResult = { providers: string[]; active: string; dimensions: number; maxBatch: number } |
   { profile: Profile; vectors?: string[] } | { status: "ok" } | { chunk: ChunkInfo } |
@@ -19,7 +20,17 @@ export type KnowledgeResult = { providers: string[]; active: string; dimensions:
   { files: Record<string, unknown>[] } | { chunks: number } |
   { repositoryId: string; sourcePath: string; language: string; spans: Record<string, unknown>[] } |
   { candidates: Candidate[]; candidateCeilingReached: boolean } |
-  { bodies: ({content: string; contentHash: string} | null)[] };
+  { references: Candidate[]; more: boolean } |
+  { repositories: Record<string, unknown>[] } |
+  { bodies: ({content: string; contentHash: string} | null)[] } | IndexStatus;
+
+type IndexStatus = {
+  state: "missing" | "running" | "complete" | "failed" | "canceled";
+  done: number;
+  total: number;
+  code?: number;
+};
+type IndexJob = { id: string; abort: AbortController; status: IndexStatus };
 
 class InvalidParams extends Error {}
 export function isInvalidParams(err: unknown): boolean { return err instanceof InvalidParams; }
@@ -41,6 +52,18 @@ function source(value: unknown): value is string {
 }
 function digest(value: unknown, empty = false): value is string {
   return typeof value === "string" && (empty && value === "" || /^[a-f0-9]{64}$/.test(value));
+}
+function repositoryIDs(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.length <= 32 &&
+    value.every((item) => digest(item)) && new Set(value).size === value.length;
+}
+function reference(value: unknown): value is Candidate {
+  return object(value) && fields(value,"repositoryId","chunkId","fingerprint","path","language","startLine","endLine","score") &&
+    digest(value.repositoryId) && digest(value.chunkId) && digest(value.fingerprint) && sourcePath(value.path) &&
+    (value.language === "go" || value.language === "markdown" || value.language === "text") &&
+    typeof value.startLine === "number" && Number.isSafeInteger(value.startLine) && value.startLine > 0 &&
+    typeof value.endLine === "number" && Number.isSafeInteger(value.endLine) && value.endLine >= value.startLine &&
+    typeof value.score === "number" && value.score >= -1 && value.score <= 1;
 }
 function sourcePath(value: unknown, maxBytes = 240): value is string {
   return typeof value === "string" && Buffer.byteLength(value) <= maxBytes &&
@@ -106,6 +129,7 @@ export class Knowledge {
   private readonly storage: Storage;
   private readonly engine: Provider;
   private readonly active: string;
+  private indexJob?: IndexJob;
   constructor(config: unknown) {
     validate(object(config) && fields(config,"provider","dataDir","modelDir","ollamaEndpoint") &&
       typeof config.dataDir === "string" && isAbsolute(config.dataDir) &&
@@ -119,10 +143,47 @@ export class Knowledge {
     this.storage = new Storage(config.dataDir);
   }
 
-  close(): void { this.storage.close(); }
+  close(): void {
+    this.indexJob?.abort.abort();
+    this.storage.close();
+  }
+
+  private indexControl(method: string, params: Record<string, unknown>): IndexStatus {
+    const { operation, ...file } = params;
+    validate(generationID(operation));
+    const current = this.indexJob;
+    if (method !== "index.start") {
+      validate(fields(params,"operation"));
+      if (current?.id !== operation) return {state:"missing",done:0,total:0};
+      if (method === "index.cancel" && current.status.state === "running") current.abort.abort();
+      return current.status;
+    }
+    if (current?.id === operation) return current.status;
+    if (current?.status.state === "running") throw new KnowledgeError(-32002);
+    const repo = file.collection;
+    validate(digest(repo));
+    const job: IndexJob = {id:operation, abort:new AbortController(), status:{state:"running",done:0,total:0}};
+    this.indexJob = job;
+    // Return the operation ID's status before starting provider work.
+    setImmediate(() => {
+      const report = (done: number, total: number) => { job.status = {state:"running",done,total}; };
+      void this.index("index.replace",repo,file,job.abort.signal,report).then(() => {
+        job.status = {...job.status,state:"complete"};
+      }).catch((err: unknown) => {
+        job.status = job.abort.signal.aborted
+          ? {...job.status,state:"canceled"}
+          : {...job.status,state:"failed",code:isInvalidParams(err) ? -32602 : err instanceof KnowledgeError ? err.code : -32603};
+      });
+    });
+    return job.status;
+  }
 
   async call(method: KnowledgeMethod, params: unknown, signal: AbortSignal): Promise<KnowledgeResult> {
     validate(object(params));
+    if (method === "index.start" || method === "index.status" || method === "index.cancel") {
+      return this.indexControl(method,params);
+    }
+    if (this.indexJob?.status.state === "running") throw new KnowledgeError(-32002);
     switch (method) {
       case "knowledge.capabilities":
         validate(fields(params));
@@ -148,16 +209,14 @@ export class Knowledge {
         return store(() => this.storage.health());
       case "index.rank": {
         const { repositories, query, filters } = params;
-        validate(fields(params,"repositories","query","filters") && text(query) && Array.isArray(repositories) &&
-          repositories.length > 0 && repositories.length <= 32 && repositories.every((value) => digest(value)) &&
-          new Set(repositories).size === repositories.length && object(filters) &&
-          Object.keys(filters).every((key) => ["path","language","documentId"].includes(key)));
-        const {path, language, documentId} = filters;
+        validate(fields(params,"repositories","query","filters") && text(query) && repositoryIDs(repositories) &&
+          object(filters) && Object.keys(filters).every((key) => ["path","language","documentId","omitDismissed"].includes(key)));
+        const {path, language, documentId, omitDismissed} = filters;
         validate((path === undefined || sourcePath(path)) &&
           (language === undefined || language === "go" || language === "markdown" || language === "text") &&
-          (documentId === undefined || digest(documentId)));
+          (documentId === undefined || digest(documentId)) && (omitDismissed === undefined || typeof omitDismissed === "boolean"));
         signal.throwIfAborted();
-        const selection = {path,language,documentId};
+        const selection = {path,language,documentId,omitDismissed};
         if (!store(() => this.storage.hasIndexedCandidates(repositories,selection))) {
           return {candidates: [], candidateCeilingReached: false};
         }
@@ -173,6 +232,25 @@ export class Knowledge {
             digest(key.repositoryId) && digest(key.chunkId) && digest(key.fingerprint)));
         signal.throwIfAborted();
         return store(() => this.storage.indexedBodies(keys as CandidateKey[]));
+      }
+      case "index.preference": {
+        const {action, candidate} = params;
+        validate(fields(params,"action","candidate") && (action === "pin" || action === "unpin" || action === "dismiss") && reference(candidate));
+        signal.throwIfAborted();
+        return store(() => this.storage.setPreference(action,candidate));
+      }
+      case "index.pins": {
+        const {repositories, offset} = params;
+        validate(fields(params,"repositories","offset") && repositoryIDs(repositories) && typeof offset === "number" &&
+          Number.isSafeInteger(offset) && offset >= 0 && offset < 1024);
+        signal.throwIfAborted();
+        return store(() => this.storage.pins(repositories,offset));
+      }
+      case "index.repos": {
+        const {repositories} = params;
+        validate(fields(params,"repositories") && repositoryIDs(repositories));
+        signal.throwIfAborted();
+        return store(() => this.storage.repositoryStats(repositories));
       }
     }
     const name = params.collection;
@@ -217,7 +295,6 @@ export class Knowledge {
       }
       case "index.ensure":
       case "index.inventory":
-      case "index.replace":
       case "index.remove":
       case "index.spans":
         validate(digest(name));
@@ -225,7 +302,9 @@ export class Knowledge {
     }
   }
 
-  private async index(method: `index.${string}`, repo: string, params: Record<string, unknown>, signal: AbortSignal): Promise<KnowledgeResult> {
+  private async index(method: `index.${string}`, repo: string, params: Record<string, unknown>, signal: AbortSignal,
+    report?: (done: number, total: number) => void): Promise<KnowledgeResult> {
+    signal.throwIfAborted();
     const base = await this.engine.inspect(signal);
     const active = indexedProfile(base);
     signal.throwIfAborted();
@@ -273,11 +352,13 @@ export class Knowledge {
     if (spans.length > 64) throw new KnowledgeError(-32109);
     store(() => this.storage.checkProfile(repo,active));
     const vectors: string[] = [];
+    report?.(0,spans.length);
     for (let i=0;i<spans.length;i+=2) {
       signal.throwIfAborted();
       const batch = spans.slice(i,i+2).map((part) => part.content);
       const embedded = await this.engine.embed(batch,false,signal,base);
       vectors.push(...embedded.vectors);
+      report?.(vectors.length,spans.length);
     }
     signal.throwIfAborted();
     return store(() => this.storage.replaceFile(repo,active,id,expected,fingerprint,path,language,spans,vectors,generation));

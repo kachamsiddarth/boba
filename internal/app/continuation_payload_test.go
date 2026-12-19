@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,7 +16,144 @@ import (
 	"testing"
 
 	"boba/internal/config"
+	"boba/internal/llm"
+	"boba/internal/permissions"
+	"boba/internal/tools"
 )
+
+func TestGroqToolContinuationRecoversOnceWithoutReexecuting(t *testing.T) {
+	const fileText = "temporary repository source\n"
+	const prompt = "Explain the agent loop."
+	firstArgs, err := json.Marshal(map[string]string{"path": `internal\agent.go`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		deny      bool
+		rejection string
+		repeat    bool
+		requests  int32
+		wantErr   error
+	}{
+		{name: "generation retry", rejection: `{"error":{"type":"invalid_request_error","failed_generation":{"attempted_arguments":"mock-private-generation"}}}`, requests: 3},
+		{name: "generation retry exhausted", rejection: `{"error":{"code":"tool_use_failed","failed_generation":"mock-private-generation"}}`, repeat: true, requests: 3, wantErr: llm.ErrToolGeneration},
+		{name: "unrelated bad request", rejection: `{"error":{"type":"invalid_request_error","message":"mock-private-generation"}}`, requests: 2, wantErr: llm.ErrInvalidRequest},
+		{name: "denied tool remains denied", deny: true, requests: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "internal"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "internal", "agent.go"), []byte(fileText), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			var rejectedRequest []byte
+			wantResult := fileText
+			if tc.deny {
+				wantResult = "Tool error: " + tools.ErrPermissionDenied.Error()
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					w.WriteHeader(500)
+					return
+				}
+				var request continuationRequest
+				if err := json.Unmarshal(data, &request); err != nil {
+					t.Error(err)
+					w.WriteHeader(400)
+					return
+				}
+				switch n := requests.Add(1); n {
+				case 1:
+					hasRead := definitionNamesContain(request.Tools, "read_file")
+					if request.Model != "openai/gpt-oss-120b" || hasRead == tc.deny ||
+						hasRead && !strings.Contains(string(request.Tools), `"required":["path"]`) {
+						t.Errorf("incorrect model or read_file definition: %+v", request)
+					}
+					_, _ = fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+						{"id":"call_read","type":"function","function":{"name":"read_file","arguments":%q}},
+						{"id":"call_unknown","type":"function","function":{"name":"unknown_tool","arguments":"{}"}},
+						{"id":"call_bad","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}
+					]},"finish_reason":"tool_calls"}]}`, string(firstArgs))
+				case 2, 3:
+					want := []continuationMessage{
+						{Role: "tool", ToolCallID: "call_read", Content: wantResult},
+						{Role: "tool", ToolCallID: "call_unknown", Content: "Tool error: " + tools.ErrUnknownTool.Error()},
+						{Role: "tool", ToolCallID: "call_bad", Content: "Tool error: " + tools.ErrInvalidArguments.Error()},
+					}
+					if len(request.Messages) != 5 || request.Messages[1].Role != "assistant" || len(request.Messages[1].ToolCalls) != 3 {
+						t.Errorf("incorrect continuation: %+v", request.Messages)
+					} else {
+						calls := request.Messages[1].ToolCalls
+						if calls[0].Function.Arguments != string(firstArgs) || calls[2].Function.Arguments != "{}" {
+							t.Errorf("incorrect replayed calls: %+v", calls)
+						}
+						for i, result := range request.Messages[2:] {
+							if result.Role != want[i].Role || result.ToolCallID != want[i].ToolCallID || result.Content != want[i].Content ||
+								calls[i].ID != result.ToolCallID {
+								t.Errorf("result %d mismatch: %+v", i, result)
+							}
+						}
+					}
+					if n == 3 && !bytes.Equal(data, rejectedRequest) {
+						t.Error("generation retry changed the completed transcript")
+					}
+					if tc.rejection != "" && (n == 2 || tc.repeat) {
+						rejectedRequest = data
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = io.WriteString(w, tc.rejection)
+						return
+					}
+					_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Finished."},"finish_reason":"stop"}]}`)
+				default:
+					t.Error("uncontrolled provider request")
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer server.Close()
+			cfg := config.Default()
+			cfg.Workspace.Root = root
+			cfg.Workspace.Filesystem.Enabled = true
+			cfg.Integrations.GitHub.Enabled = false
+			cfg.LLM = &config.LLM{Provider: "openai-compatible", BaseURL: server.URL + "/openai/v1", Model: "openai/gpt-oss-120b", APIKeyEnv: "BOBA_TEST_KEY", Timeout: "5s"}
+			if tc.deny {
+				cfg.Permissions = &permissions.Config{Tools: map[string]permissions.Decision{"read_file": permissions.Deny}}
+			}
+			application, err := New(cfg, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service, err := application.BuildRunService(cfg.LLM, func(string) string { return "test-key" }, server.Client(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer service.Close()
+			attempts := 0
+			ctx := WithToolObserver(t.Context(), func(string) { attempts++ })
+			response, turn, err := service.Continue(ctx, nil, prompt)
+			if !errors.Is(err, tc.wantErr) || requests.Load() != tc.requests || attempts != 3 {
+				t.Fatalf("error %v; provider requests %d; tool attempts %d", err, requests.Load(), attempts)
+			}
+			if tc.wantErr != nil {
+				if len(turn) != 0 || strings.Contains(err.Error(), "mock-private-generation") {
+					t.Fatalf("failed request leaked data or returned a partial turn: %v", err)
+				}
+				return
+			}
+			if response.Message.Content != "Finished." || llm.ValidateCompletedTurn(turn) != nil {
+				t.Fatalf("invalid completed turn: %+v", turn)
+			}
+			if _, err := json.Marshal(turn); err != nil {
+				t.Fatalf("completed turn cannot be stored: %v", err)
+			}
+		})
+	}
+}
 
 type continuationRequest struct {
 	Model      string                `json:"model"`
