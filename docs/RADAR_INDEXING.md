@@ -218,6 +218,149 @@ Retrieval is local and opens SQLite read-only. Searching an empty index does
 not create a database. Snippets are untrusted data for the caller. Build the
 Go application and sidecar together when upgrading.
 
+## Persistent engineering events
+
+Engineering events are optional and separate from the vector index. Go
+collects and correlates events. The Node sidecar, embedding providers and
+LLM are outside this path. A configured event checkout stays selected across
+monitor restarts. Registration for vector search remains session-scoped.
+
+Add the following to an explicit Boba configuration file. List each trusted
+Git checkout directly, with up to eight absolute roots.
+
+```yaml
+radar:
+  events_enabled: true
+  repository_roots:
+    - 'D:\Projects\my-project'
+  git_collector: true
+  execution_collector: true
+  poll_interval: 30s
+  retention_days: 30
+```
+
+The poll interval accepts 5 seconds to 10 minutes. Retention accepts 1 to 180
+days. Both settings default to the values above. No background process is
+started by setting `events_enabled`, opening Boba, or registering a vector
+checkout.
+
+### Build and operate the monitor on Windows
+
+From the Boba source checkout, choose a destination for your executable.
+Use the same configuration file in each terminal.
+
+```powershell
+go build -o .\dist\boba.exe ./cmd/boba
+go test -v ./internal/radar/events
+$config = (Resolve-Path .\configs\boba.yaml).Path
+.\dist\boba.exe --config $config radar start
+```
+
+The last command runs the monitor in that terminal. From a second PowerShell
+terminal, check its heartbeat, list repository IDs, inspect events, and stop it.
+Use `radar start --detach` to launch it and return to PowerShell immediately.
+
+```powershell
+$config = (Resolve-Path .\configs\boba.yaml).Path
+.\dist\boba.exe --config $config radar health
+.\dist\boba.exe --config $config radar repos
+.\dist\boba.exe --config $config radar events
+.\dist\boba.exe --config $config radar findings
+.\dist\boba.exe --config $config radar stop
+```
+
+In an enabled TUI, `/radar monitor start` launches a detached Boba process.
+This process is separate from the TUI. Use `/radar monitor status` to confirm
+its heartbeat or the foreground command to diagnose startup errors. Stop
+the monitor before changing its configuration. Boba does not install an
+OS service or arrange for startup at sign-in.
+
+| TUI command | Purpose |
+| --- | --- |
+| `/radar events [repository-id\|all] [before-id]` | Read a page of events. Use the last event ID for the next page. |
+| `/radar findings [open\|resolved\|dismissed\|all] [after-id]` | List findings. Use the last finding ID for the next page. |
+| `/radar finding <id>` | Show the finding and the underlying event records. |
+| `/radar resolve <id>`, `/radar dismiss-finding <id>` | Close a finding without changing event history. |
+| `/radar monitor repos`, `/radar monitor status`, `/radar monitor health` | View configured repository IDs or monitor state. |
+| `/radar monitor start`, `/radar monitor stop` | Launch or stop the monitor. |
+| `/radar monitor pause`, `/radar monitor resume` | Pause or resume collection. |
+| `/radar monitor git-on`, `/radar monitor git-off` | Change the Git collector setting for the running monitor. |
+| `/radar monitor execution-on`, `/radar monitor execution-off` | Change the Boba execution collector setting for the running monitor. |
+
+Monitor controls apply to the active process. A new process reloads the YAML
+defaults. Explicit Boba commands use the YAML execution collector setting
+when no monitor is running. Status shows the heartbeat, pause and collector
+state, and the last completed collection cycle. The existing
+`Unavailable` counter counts failures in that cycle. When nonzero,
+`LastCycleDiagnostics` reports the failing stage, stable code, time, and
+repository ID where applicable. Retention failures apply to the whole database.
+The heartbeat measures process liveness. A cycle timestamp and diagnostics
+report collection independently. Empty CLI result pages use JSON `[]`.
+
+### What the collectors observe
+
+The Git collector takes a baseline and polls the selected checkouts with
+Boba's bounded read-only Git reader. It records newly observed commits on the
+checked-out branch, local branch creation and switching, eligible working-tree
+changes, and changes to a small set of dependency manifests and lockfiles.
+The reader accepts VS Code's `branch.<name>.vscode-merge-base` metadata for
+valid branch names while keeping its other configuration checks.
+Changes to the same dirty file can be detected by a content fingerprint.
+No commit messages, patches or source bodies are stored. Linked worktrees,
+external alternates, and other Git layouts rejected by the existing safe
+reader are unsupported. Polling can miss intermediate actions that are
+reversed between scans. Reconciliation uses a bounded first-parent history
+and records a history gap when it cannot bridge downtime.
+
+Boba records builds from `boba tools build` and the TUI custom tool builder
+when their project directory is a configured checkout. To record a test run,
+explicitly invoke Boba's Go test command on a trusted checkout:
+
+```powershell
+.\dist\boba.exe --config $config radar test 'D:\Projects\my-project'
+```
+
+This invokes `go test ./...` with a ten-minute deadline and offline Go module
+resolution. Tests execute project code as your Windows user, so use only
+trusted checkouts. Go and the needed dependencies must already be available
+locally. Boba does not observe other terminal commands, editor keystrokes,
+or test runs performed outside Boba. The collector saves a fixed command
+label, exit status, duration, outcome summary, and Git identity when it can
+verify it. Raw output stays on the command's existing output stream and is
+never added to the event database.
+
+### Storage, process control, and findings
+
+The event database lives under your user configuration directory. On Windows
+it is `%APPDATA%\boba\radar-events\events.db`. The monitor and its clients
+exchange heartbeat and control state through a SQLite row in that directory.
+This is local IPC protected by the current user's filesystem permissions.
+Windows creates the event directory with a protected user-and-SYSTEM ACL and
+verifies it before opening the store. There is no listening network socket.
+Keep the database on a local filesystem. A separate SQLite database holds
+the monitor's exclusive write reservation, which the OS releases on process
+exit. An interrupted scan keeps its previous committed snapshot.
+
+The event database has its own application ID and schema version. The v2
+migration adds the last-cycle report to the monitor row while preserving
+existing events, snapshots, and findings. When upgrading a running v1
+monitor, stop it with the old executable before starting the upgraded one.
+The database stores events, per-checkout scan snapshots, findings, and monitor controls.
+Event rows carry an ID, repository, kind, observation time, source, branch,
+commit, bounded metadata and a unique fingerprint. Repository, event kind,
+timestamp, and commit have indexes. Snapshot changes and their events commit
+together. The monitor retains up to 12,000 events and 2,000 findings,
+bounded by the configured retention period and a SQLite page limit.
+
+Findings show associations with evidence. Boba looks for test failures at an
+observed commit, recovery of the same test command at a later observed commit,
+repeated failures connected to the same file, distinct changes to that file,
+and command failures following dependency changes. Rules check branch, commit,
+time or command identity where applicable and analyze the latest 100 events
+per repository. A finding links back to the source events. Temporal proximity
+does not establish causation. Events and findings stay out of agent requests,
+including turns that use shared pins.
+
 ## Windows integration tests
 
 Run from the repository root with Node 24, a working local Ollama installation

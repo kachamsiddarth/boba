@@ -25,6 +25,9 @@ const (
 
 var errOutputLimit = errors.New("Git output limit exceeded")
 
+// ErrUnsupportedConfig reports that the local Git configuration failed isolation checks.
+var ErrUnsupportedConfig = errors.New("unsupported local Git configuration")
+
 type runner struct {
 	root       *workspace.Root
 	executable string
@@ -103,7 +106,7 @@ func (r *runner) run(ctx context.Context, args ...string) (string, error) {
 		return "", err
 	}
 	if !supportedConfig(configOutput) {
-		return "", errors.New("unsupported local Git configuration")
+		return "", ErrUnsupportedConfig
 	}
 	if args[0] == "status" || (args[0] == "diff" && !slices.Contains(args, "--cached")) {
 		if err := checkWorktree(ctx, root); err != nil {
@@ -236,12 +239,40 @@ func supportedConfig(output string) bool {
 					return false
 				}
 			case "branch":
-				if field != "remote" && field != "merge" {
+				switch field {
+				case "remote", "merge":
+				case "vscode-merge-base":
+					// Git does not use this editor metadata to run commands
+					// or resolve references for Boba's read-only queries.
+					if !validBranchSubsection(rest[:lastDot]) {
+						return false
+					}
+				default:
 					return false
 				}
 			default:
 				return false
 			}
+		}
+	}
+	return true
+}
+
+// Match Git's literal branch-name rules without interpreting shorthand,
+// expanding checkout syntax, or passing configuration to another command.
+func validBranchSubsection(name string) bool {
+	if name == "" || name == "HEAD" || name[0] == '-' || strings.HasSuffix(name, ".") ||
+		strings.Contains(name, "..") || strings.Contains(name, "@{") {
+		return false
+	}
+	for _, c := range name {
+		if c <= ' ' || c == 127 || strings.ContainsRune("~^:?*[\\", c) {
+			return false
+		}
+	}
+	for component := range strings.SplitSeq(name, "/") {
+		if component == "" || strings.HasPrefix(component, ".") || strings.HasSuffix(component, ".lock") {
+			return false
 		}
 	}
 	return true

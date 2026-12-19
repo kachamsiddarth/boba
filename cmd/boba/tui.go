@@ -63,6 +63,12 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 			}
 			settings := tui.Settings{Workspace: workspace, LogLevel: cfg.Logging.Level, ContextEnabled: cfg.Context != nil, OpenBrowser: openBrowser}
 			settings.RadarContextBytes = radarContextBytes
+			if cfg.Radar.EventsEnabled {
+				file := *configPath
+				settings.RadarEvents = func(ctx context.Context, args []string) (string, error) {
+					return radarEventAction(ctx, cfg.Radar, file, args)
+				}
+			}
 			if len(roots) != 0 {
 				settings.RadarSetupError = radarErr
 				settings.OpenRadar = func(ctx context.Context) (tui.Radar, error) {
