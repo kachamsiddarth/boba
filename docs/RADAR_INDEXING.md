@@ -80,6 +80,39 @@ uses its own collection identity and chunker profile. Changing the configured
 embedding provider or model makes an existing index incompatible and requires
 an explicit rebuild. Radar never downloads embedding models at runtime.
 
+## Retrieve code context
+
+Call the registered service's `Search(ctx, indexing.SearchRequest{Query: ...})`
+to retrieve context explicitly. By default it searches every repository
+registered with that service. Set `RepositoryIDs` to restrict the search to a
+subset. Optional filter fields select an exact repository-relative path, an
+indexed document ID, or a stored language (`go`, `markdown`, or `text` for
+the fallback). Paths use forward slashes. Absolute and traversal paths are
+invalid. Only indexes compatible with the active embedding profile participate.
+
+The sidecar checks the repository and metadata filters before embedding.
+A search with no matching indexed chunks returns empty without contacting the
+embedding provider. Otherwise the sidecar embeds the query once and uses cosine
+similarity across the matching SQLite vectors. It sends at most 24 ranked
+candidates to Go. Go checks the
+current repository boundary, ignore rules, file fingerprint, and source range
+before accepting a snippet. It reports stale omissions and whether the candidate
+ceiling was reached, so an undersized result is visible. Freshness describes
+the filesystem observation during the search. Files can change afterwards.
+
+Results retain their cosine score and include repository ID, source path,
+physical line range, language, chunk ID, file fingerprint, and snippet.
+Selection prefers up to two chunks per file before filling from the same file.
+It removes exact content duplicates and copies that differ only in boundary
+newlines. The default limit is eight results and 3,072 UTF-8 snippet bytes.
+Callers can request up to 12 results and 8,192 bytes. Chunks that cannot fit are
+skipped whole and counted in the budget omissions.
+
+Retrieval is local and opens SQLite read-only. Searching an empty index does
+not create a database. Snippets are untrusted data for the caller.
+This API does not send snippets to the agent or introduce a TUI action. Build
+the Go application and sidecar together when upgrading.
+
 ## Windows integration tests
 
 Run from the repository root with Node 24, a working local Ollama installation
@@ -97,4 +130,5 @@ go test ./internal/radar/indexing -run TestIndexWithLocalProviders -count=1 -v
 
 The integration test creates a disposable checkout and SQLite store, indexes
 synthetic Go and Markdown, restarts the compiled sidecar, queries the persisted
-vectors, and verifies replacement and deletion.
+vectors, verifies provenance, rejects stale retrieval candidates, and checks
+replacement and deletion.

@@ -18,6 +18,18 @@ type observation struct {
 // revalidatePrune rereads the policy from the approved root. The sidecar checks
 // the recorded metadata again under the SQLite write lock before deleting.
 func revalidatePrune(ctx context.Context, root *os.Root, path string) ([]sidecar.PruneObservation, error) {
+	check, err := inspectIndexedPath(ctx, root, path)
+	return check.proof, err
+}
+
+type pathInspection struct {
+	proof []sidecar.PruneObservation
+	data  []byte
+}
+
+// inspectIndexedPath shares the repository boundary and file policy for pruning
+// and retrieval. Ambiguous replacements produce neither content nor proof.
+func inspectIndexedPath(ctx context.Context, root *os.Root, path string) (result pathInspection, err error) {
 	var observed []observation
 	read := func(name string) (os.FileInfo, error) {
 		info, err := root.Lstat(name)
@@ -29,13 +41,14 @@ func revalidatePrune(ctx context.Context, root *os.Root, path string) ([]sidecar
 	}
 	parts := strings.Split(path, "/")
 	if !portablePath(path) || len(parts) > maxDepth+1 {
-		return nil, ErrScan
+		return result, ErrScan
 	}
 	var rules []ignoreRule
 	excluded := false
+	var source []byte
 	for i := 0; i <= len(parts); i++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return result, err
 		}
 		name := "."
 		if i > 0 {
@@ -43,7 +56,7 @@ func revalidatePrune(ctx context.Context, root *os.Root, path string) ([]sidecar
 		}
 		info, err := read(name)
 		if err != nil {
-			return nil, err
+			return result, err
 		}
 		if info == nil {
 			excluded = i > 0
@@ -57,34 +70,37 @@ func revalidatePrune(ctx context.Context, root *os.Root, path string) ([]sidecar
 		if !info.IsDir() {
 			// Links and other ambiguous replacements are retained conservatively.
 			if !info.Mode().IsRegular() || i == 0 {
-				return nil, nil
+				return result, nil
 			}
 			excluded = i < len(parts) || language(name) == "" || info.Size() > MaxFileBytes
 			if !excluded {
 				data, err := readRegular(root, name, info, MaxFileBytes)
 				if err != nil && !errors.Is(err, errLinkedFile) {
-					return nil, err
+					return result, err
 				}
 				excluded = err != nil || !safeSource(data)
+				if !excluded {
+					source = data
+				}
 			}
 			break
 		}
 		if i == len(parts) {
-			return nil, nil
+			return result, nil
 		}
 		if i > 0 {
 			marker, err := read(filepath.Join(name, ".git"))
 			if err != nil {
-				return nil, err
+				return result, err
 			}
 			if marker != nil && marker.IsDir() {
 				if _, err := read(filepath.Join(name, ".git", "HEAD")); err != nil {
-					return nil, err
+					return result, err
 				}
 			}
 			nested, err := gitMarker(root, name)
 			if err != nil {
-				return nil, err
+				return result, err
 			}
 			if nested {
 				excluded = true
@@ -92,19 +108,19 @@ func revalidatePrune(ctx context.Context, root *os.Root, path string) ([]sidecar
 			}
 		}
 		if _, err := read(filepath.Join(name, ".gitignore")); err != nil {
-			return nil, err
+			return result, err
 		}
 		own, err := ignorePatterns(root, name)
 		if err != nil {
-			return nil, err
+			return result, err
 		}
 		if len(rules)+len(own) > 1024 {
-			return nil, ErrLimit
+			return result, ErrLimit
 		}
 		rules = append(rules, own...)
 	}
-	if !excluded {
-		return nil, nil
+	if !excluded && source == nil {
+		return result, nil
 	}
 	proof := make([]sidecar.PruneObservation, 0, len(observed))
 	for _, state := range observed {
@@ -112,12 +128,12 @@ func revalidatePrune(ctx context.Context, root *os.Root, path string) ([]sidecar
 		entry := sidecar.PruneObservation{Path: filepath.ToSlash(state.path)}
 		if state.info == nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				return nil, ErrScan
+				return result, ErrScan
 			}
 		} else {
 			if err != nil || !os.SameFile(state.info, current) || state.info.Mode() != current.Mode() ||
 				!state.info.ModTime().Equal(current.ModTime()) || state.info.Size() != current.Size() {
-				return nil, ErrScan
+				return result, ErrScan
 			}
 			mode := "file"
 			switch {
@@ -126,7 +142,7 @@ func revalidatePrune(ctx context.Context, root *os.Root, path string) ([]sidecar
 			case current.Mode()&os.ModeSymlink != 0:
 				mode = "link"
 			case !current.Mode().IsRegular():
-				return nil, nil
+				return result, nil
 			}
 			entry.Stamp = &sidecar.PruneStamp{Mode: mode, ModifiedMillis: current.ModTime().UnixMilli()}
 			if mode == "file" {
@@ -135,5 +151,10 @@ func revalidatePrune(ctx context.Context, root *os.Root, path string) ([]sidecar
 		}
 		proof = append(proof, entry)
 	}
-	return proof, ctx.Err()
+	if excluded {
+		result.proof = proof
+	} else {
+		result.data = source
+	}
+	return result, ctx.Err()
 }
