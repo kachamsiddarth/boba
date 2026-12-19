@@ -78,25 +78,34 @@ func New(provider llm.Provider, definitions Definitions, executor Executor, mode
 
 // Run returns the final assistant response or an execution error.
 func (a *Agent) Run(ctx context.Context, message string) (llm.Response, error) {
-	response, err := a.run(ctx, nil, message, nil)
+	response, err := a.run(ctx, nil, message, "", nil)
 	return response, err
 }
 
 // Continue appends one complete turn to a copy of history. On failure no
 // transcript is returned for persistence.
 func (a *Agent) Continue(ctx context.Context, history []llm.Message, message string) (llm.Response, []llm.Message, error) {
+	return a.ContinueWithReference(ctx, history, message, "")
+}
+
+// ContinueWithReference adds an untrusted reference to the request view of
+// the active user message. The reference does not become part of the transcript.
+func (a *Agent) ContinueWithReference(ctx context.Context, history []llm.Message, message, reference string) (llm.Response, []llm.Message, error) {
 	var turn []llm.Message
-	response, err := a.run(ctx, history, message, &turn)
+	response, err := a.run(ctx, history, message, reference, &turn)
 	return response, turn, err
 }
 
-func (a *Agent) run(ctx context.Context, history []llm.Message, message string, turn *[]llm.Message) (llm.Response, error) {
+func (a *Agent) run(ctx context.Context, history []llm.Message, message, reference string, turn *[]llm.Message) (llm.Response, error) {
 	if strings.TrimSpace(message) == "" {
 		return llm.Response{}, fmt.Errorf("%w: message must not be empty", llm.ErrInvalidRequest)
 	}
 	ctx, cancel := context.WithTimeout(ctx, RunTimeout)
 	defer cancel()
 	active := []llm.Message{{Role: llm.RoleUser, Content: message}}
+	if reference != "" {
+		ctx = tools.WithRequiredApproval(ctx)
+	}
 	remainingCalls := MaxToolCalls
 	retriedGeneration := false
 	for iteration := 1; iteration <= MaxProviderRequests; iteration++ {
@@ -114,16 +123,21 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message string, 
 			definitions = a.definitions.Definitions()
 		}
 		var messages []llm.Message
+		requestTurn := active
+		if reference != "" {
+			requestTurn = slices.Clone(active)
+			requestTurn[0].Content += reference
+		}
 		if a.selector != nil {
 			var err error
-			messages, err = a.selector.Select(ctx, a.model, definitions, history, active)
+			messages, err = a.selector.Select(ctx, a.model, definitions, history, requestTurn)
 			if err != nil {
 				return llm.Response{}, err
 			}
 		} else {
-			messages = make([]llm.Message, 0, len(history)+len(active))
+			messages = make([]llm.Message, 0, len(history)+len(requestTurn))
 			messages = append(messages, history...)
-			messages = append(messages, active...)
+			messages = append(messages, requestTurn...)
 		}
 		req := llm.Request{Model: a.model, Messages: messages, Tools: definitions}
 		start := time.Now()

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,6 +91,22 @@ func TestIndexWithLocalProviders(t *testing.T) {
 			if inspected, err := index.Inspect(ctx, pin); err != nil || inspected.Content != before.Matches[0].Content {
 				t.Fatalf("inspect after restart: %+v %v", inspected, err)
 			}
+			writeFixture(t, root, ".gitignore", "docs/ocean.md\n")
+			if _, err := index.Inspect(ctx, pin); !errors.Is(err, ErrStaleResult) || !strings.Contains(err.Error(), "excluded") {
+				t.Fatalf("newly ignored pin was eligible: %v", err)
+			}
+			if err := os.Remove(filepath.Join(root, ".gitignore")); err != nil {
+				t.Fatal(err)
+			}
+			if err := index.SetPreference(ctx, "dismiss", pin); err != nil {
+				t.Fatal(err)
+			}
+			if page, err := index.Pins(ctx, 0); err != nil || len(page.References) != 0 {
+				t.Fatalf("dismissed pin was listed: %+v %v", page, err)
+			}
+			if err := index.SetPreference(ctx, "pin", pin); err != nil {
+				t.Fatal(err)
+			}
 			if data, err := os.ReadFile(filepath.Join(root, "docs", "ocean.md")); err != nil || string(data) != ocean {
 				t.Fatalf("Radar preferences changed the repository source: %v", err)
 			}
@@ -114,13 +131,16 @@ func TestIndexWithLocalProviders(t *testing.T) {
 			if err := index.SetPreference(ctx, "unpin", pin); err != nil {
 				t.Fatal(err)
 			}
+			if page, err := index.Pins(ctx, 0); err != nil || len(page.References) != 0 {
+				t.Fatalf("removed pin was listed: %+v %v", page, err)
+			}
 			if stale, err := index.Search(ctx, request); err != nil || stale.StaleOmitted != 2 || len(stale.Matches) != 0 {
 				t.Fatalf("modified source was treated as current: %+v %v", stale, err)
 			}
 			if err := os.Remove(filepath.Join(root, "docs", "ocean.md")); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := index.Inspect(ctx, pin); !errors.Is(err, ErrStaleResult) {
+			if _, err := index.Inspect(ctx, pin); !errors.Is(err, ErrStaleResult) || !strings.Contains(err.Error(), "missing") {
 				t.Fatalf("expected unavailable pin for deleted source, got %v", err)
 			}
 			handle, err := os.OpenRoot(root)

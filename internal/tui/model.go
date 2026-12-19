@@ -35,6 +35,7 @@ type Settings struct {
 	OpenBrowser                                        func(context.Context, string) error
 	OpenRadar                                          func(context.Context) (Radar, error)
 	RadarSetupError                                    error
+	RadarContextBytes                                  int
 	// ExportProviderCredential is only used to redact the configured provider key.
 	ExportProviderCredential string
 }
@@ -209,6 +210,15 @@ func cleanText(value string) string {
 }
 
 func (m *model) start(message string) {
+	if m.radar.shareNext && m.radar.cancel != nil {
+		m.add("Radar", "Wait for the current Radar operation before sending a prompt with pins.")
+		return
+	}
+	var share Radar
+	if m.radar.shareNext {
+		share = m.radar.service
+		m.radar.shareNext, m.radar.sharing = false, share != nil
+	}
 	m.submitted = string(m.input)
 	m.input, m.cursor = nil, 0
 	m.add("You", message)
@@ -224,7 +234,7 @@ func (m *model) start(message string) {
 			case <-ctx.Done():
 			}
 		})
-		response, turn, err := m.runtime.Continue(ctx, history, message)
+		response, turn, err := m.continueWithRadar(ctx, history, message, share)
 		select {
 		case m.approval.events <- turnDone{response, turn, err}:
 		case <-m.ctx.Done():
@@ -239,6 +249,9 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.waitEvent()
 	case radarDone:
 		m.finishRadar(event)
+		return m, m.waitEvent()
+	case radarShareNotice:
+		m.add("Radar", string(event))
 		return m, m.waitEvent()
 	case contextChanged:
 		m.refreshContext()
@@ -305,6 +318,7 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.waitEvent()
 	case turnDone:
 		m.cancelTurn, m.pending, m.activity = nil, nil, ""
+		m.radar.sharing = false
 		if event.err != nil {
 			if len(m.input) == 0 {
 				m.input = []rune(m.submitted)
@@ -657,6 +671,7 @@ func (m *model) slash(command string) tea.Cmd {
 			m.add("Warning", "Cancel or finish the active turn before clearing.")
 		} else {
 			m.history, m.entries, m.turns = nil, nil, 0
+			m.radar.shareNext = false
 			m.contextPanel = contextPanel{}
 			m.contextFeed.clear()
 			m.reflow()

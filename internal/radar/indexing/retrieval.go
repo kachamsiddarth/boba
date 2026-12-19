@@ -196,19 +196,31 @@ func matchesSource(lines []string, candidate sidecar.Candidate, content string) 
 }
 
 func liveLines(ctx context.Context, repo checkout, c sidecar.Candidate) []string {
+	lines, _ := currentSourceLines(ctx, repo, c)
+	return lines
+}
+
+func currentSourceLines(ctx context.Context, repo checkout, c sidecar.Candidate) ([]string, string) {
 	root, err := repo.root.Open()
 	if err != nil {
-		return nil
+		return nil, "repository unavailable"
 	}
 	defer root.Close()
 	if ok, err := gitMarker(root, "."); err != nil || !ok {
-		return nil
+		return nil, "repository identity unavailable"
 	}
 	checked, err := inspectIndexedPath(ctx, root, c.Path)
-	if err != nil || checked.data == nil || sum(checked.data) != c.Fingerprint {
-		return nil
+	switch {
+	case err != nil:
+		return nil, "source could not be safely verified"
+	case checked.missing:
+		return nil, "source file is missing"
+	case checked.data == nil:
+		return nil, "source excluded by current file policy or unsafe to read"
+	case sum(checked.data) != c.Fingerprint:
+		return nil, "source fingerprint changed"
 	}
-	return strings.Split(strings.ReplaceAll(string(checked.data), "\r\n", "\n"), "\n")
+	return strings.Split(strings.ReplaceAll(string(checked.data), "\r\n", "\n"), "\n"), ""
 }
 
 func (result *SearchResult) selectMatches(fresh []Match, request SearchRequest) {

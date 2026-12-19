@@ -23,8 +23,9 @@ func revalidatePrune(ctx context.Context, root *os.Root, path string) ([]sidecar
 }
 
 type pathInspection struct {
-	proof []sidecar.PruneObservation
-	data  []byte
+	proof   []sidecar.PruneObservation
+	data    []byte
+	missing bool
 }
 
 // inspectIndexedPath shares the repository boundary and file policy for pruning
@@ -60,6 +61,7 @@ func inspectIndexedPath(ctx context.Context, root *os.Root, path string) (result
 		}
 		if info == nil {
 			excluded = i > 0
+			result.missing = excluded
 			break
 		}
 		if i > 0 && (ignoredPath(rules, name, info.IsDir()) ||
