@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -97,6 +98,7 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message string, 
 	defer cancel()
 	active := []llm.Message{{Role: llm.RoleUser, Content: message}}
 	remainingCalls := MaxToolCalls
+	retriedGeneration := false
 	for iteration := 1; iteration <= MaxProviderRequests; iteration++ {
 		if err := ctx.Err(); err != nil {
 			return llm.Response{}, err
@@ -126,8 +128,18 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message string, 
 		req := llm.Request{Model: a.model, Messages: messages, Tools: definitions}
 		start := time.Now()
 		response, err := a.provider.Complete(ctx, req)
-		a.logger.DebugContext(ctx, "model request completed", "iteration", iteration, "duration", time.Since(start), "success", err == nil)
+		a.logger.DebugContext(ctx, "model request completed", "iteration", iteration, "duration", time.Since(start),
+			"success", err == nil, "tool_calls_attempted", MaxToolCalls-remainingCalls,
+			"prompt_tokens", response.Usage.PromptTokens, "completion_tokens", response.Usage.CompletionTokens)
 		if err != nil {
+			if errors.Is(err, llm.ErrToolGeneration) {
+				if !retriedGeneration && iteration < MaxProviderRequests && len(definitions) > 0 && ctx.Err() == nil {
+					retriedGeneration = true
+					a.logger.DebugContext(ctx, "retrying rejected model tool generation", "iteration", iteration)
+					continue
+				}
+				return llm.Response{}, fmt.Errorf("provider request %d after %d tool attempts: %w", iteration, MaxToolCalls-remainingCalls, err)
+			}
 			return llm.Response{}, err
 		}
 		if err := ctx.Err(); err != nil {
@@ -153,8 +165,9 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message string, 
 			return llm.Response{}, err
 		}
 		remainingCalls -= len(assistant.ToolCalls)
+		assistant.ToolCalls = slices.Clone(assistant.ToolCalls)
 		active = append(active, assistant)
-		for _, call := range assistant.ToolCalls {
+		for i, call := range assistant.ToolCalls {
 			if err := ctx.Err(); err != nil {
 				return llm.Response{}, err
 			}
@@ -163,6 +176,12 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message string, 
 				result = recoverableMessage(err)
 				if result == "" {
 					return llm.Response{}, err
+				}
+				if !llm.ValidToolArguments(call.Arguments) {
+					// Preserve the call ID and error for the model, but don't
+					// replay invalid JSON in the API or the saved transcript.
+					// The executor saw the original arguments and rejected them.
+					assistant.ToolCalls[i].Arguments = []byte("{}")
 				}
 			}
 			active = append(active, llm.Message{Role: llm.RoleTool, ToolCallID: call.ID, ToolName: call.Name, Content: result})

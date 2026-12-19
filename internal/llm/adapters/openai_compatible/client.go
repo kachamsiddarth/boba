@@ -36,6 +36,7 @@ type Client struct {
 	apiKey     string
 	timeout    time.Duration
 	httpClient *http.Client
+	groq       bool
 }
 
 var _ llm.Provider = (*Client)(nil)
@@ -69,7 +70,9 @@ func NewClient(cfg Config, httpClient *http.Client) (*Client, error) {
 	if !strings.HasSuffix(endpoint, "/chat/completions") {
 		endpoint += "/chat/completions"
 	}
-	return &Client{endpoint: endpoint, model: cfg.Model, apiKey: cfg.APIKey, timeout: cfg.Timeout, httpClient: &client}, nil
+	groq := u.Scheme == "https" && strings.EqualFold(u.Hostname(), "api.groq.com") &&
+		(u.Port() == "" || u.Port() == "443")
+	return &Client{endpoint: endpoint, model: cfg.Model, apiKey: cfg.APIKey, timeout: cfg.Timeout, httpClient: &client, groq: groq}, nil
 }
 
 func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, error) {
@@ -100,6 +103,11 @@ func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, e
 	}
 	if len(wire.Tools) > 0 {
 		wire.ToolChoice = "auto"
+		// Groq's Chat API defaults to parallel calls, which these models do not support.
+		if c.groq && (model == "openai/gpt-oss-120b" || model == "openai/gpt-oss-20b") {
+			parallel := false
+			wire.ParallelToolCalls = &parallel
+		}
 	}
 	body, err := json.Marshal(wire)
 	if err != nil {
@@ -163,13 +171,20 @@ func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, e
 	if len(result.Choices) == 0 {
 		return llm.Response{}, failure("response has no choices")
 	}
-	message, err := decodeMessage(result.Choices[0].Message)
+	choice := result.Choices[0]
+	message, err := decodeMessage(choice.Message)
 	if err != nil {
 		return llm.Response{}, err
 	}
+	if choice.FinishReason == "tool_calls" && len(message.ToolCalls) == 0 {
+		return llm.Response{}, failure("response ended with tool_calls but contained no calls")
+	}
+	if len(message.ToolCalls) != 0 && (choice.FinishReason == "length" || choice.FinishReason == "content_filter") {
+		return llm.Response{}, failure("provider returned an incomplete tool call batch")
+	}
 	return llm.Response{
 		Message:      message,
-		FinishReason: result.Choices[0].FinishReason,
+		FinishReason: choice.FinishReason,
 		Usage:        llm.Usage{PromptTokens: result.Usage.PromptTokens, CompletionTokens: result.Usage.CompletionTokens, TotalTokens: result.Usage.TotalTokens},
 	}, nil
 }
@@ -209,17 +224,23 @@ func statusError(status int, body []byte, headers http.Header, now time.Time) er
 	var retryAfter time.Duration
 	switch {
 	case status == 400:
-		code, _, _ := providerErrorDetails(body)
-		switch strings.ToLower(code) {
+		details := providerErrorDetails(body)
+		switch strings.ToLower(details.Code) {
 		case "invalid_api_key", "incorrect_api_key", "authentication_error", "unauthorized":
 			category = llm.ErrAuthentication
 			message = "check the configured API key and account permissions"
 		case "rate_limit_exceeded", "insufficient_quota":
 			category = llm.ErrRateLimited
 			message = "check the provider's rate, quota, and usage limits"
+		case "failed_generation", "tool_use_failed":
+			category = llm.ErrToolGeneration
 		default:
-			category = llm.ErrInvalidRequest
-			message = invalidRequestDiagnostic(body)
+			if strings.EqualFold(details.Type, "invalid_request_error") && details.FailedGeneration != nil {
+				category = llm.ErrToolGeneration
+			} else {
+				category = llm.ErrInvalidRequest
+				message = invalidRequestDiagnostic(details)
+			}
 		}
 	case status == 401 || status == 403:
 		category = llm.ErrAuthentication
@@ -245,35 +266,35 @@ func statusError(status int, body []byte, headers http.Header, now time.Time) er
 
 // invalidRequestDiagnostic extracts only recognized error codes. Provider
 // messages are arbitrary text and can echo prompts, arguments, or credentials.
-func invalidRequestDiagnostic(body []byte) string {
-	code, typ, _ := providerErrorDetails(body)
-	switch strings.ToLower(code) {
-	case "failed_generation", "tool_use_failed":
-		return "the model could not produce a valid response or tool call; retry or check model tool support"
+func invalidRequestDiagnostic(details errorDetails) string {
+	switch strings.ToLower(details.Code) {
 	case "context_length_exceeded", "maximum_context_length_exceeded":
 		return "the request exceeds the model context limit; shorten the conversation or reduce the context budget"
 	case "model_not_found", "model_decommissioned":
 		return "the configured model is unavailable; check llm.model and the provider endpoint"
 	}
-	switch strings.ToLower(typ) {
+	switch strings.ToLower(details.Type) {
 	case "invalid_request_error":
 		return "the provider rejected the request format; check model compatibility and tool schemas"
 	}
 	return "the provider rejected the request; check the model, request size, and tool compatibility"
 }
 
-func providerErrorDetails(body []byte) (code, typ, message string) {
+type errorDetails struct {
+	Code             string           `json:"code"`
+	Type             string           `json:"type"`
+	Message          string           `json:"message"`
+	FailedGeneration *json.RawMessage `json:"failed_generation"`
+}
+
+func providerErrorDetails(body []byte) errorDetails {
 	var envelope struct {
-		Error struct {
-			Code    string `json:"code"`
-			Type    string `json:"type"`
-			Message string `json:"message"`
-		} `json:"error"`
+		Error errorDetails `json:"error"`
 	}
-	if len(body) > 0 {
-		_ = json.Unmarshal(body, &envelope)
+	if len(body) > 0 && json.Unmarshal(body, &envelope) != nil {
+		return errorDetails{}
 	}
-	return envelope.Error.Code, envelope.Error.Type, envelope.Error.Message
+	return envelope.Error
 }
 
 func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
@@ -303,8 +324,7 @@ func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
 }
 
 func classifyRateLimit(body []byte, headers http.Header) llm.RateLimitScope {
-	_, _, message := providerErrorDetails(body)
-	message = strings.ToLower(message)
+	message := strings.ToLower(providerErrorDetails(body).Message)
 	switch {
 	case strings.Contains(message, "tokens per minute"), strings.Contains(message, "token per minute"), strings.Contains(message, "(tpm)"):
 		return llm.RateLimitTokensPerMinute

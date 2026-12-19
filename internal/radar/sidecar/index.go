@@ -1,6 +1,20 @@
 package sidecar
 
-import "context"
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+const (
+	indexPollInterval = 150 * time.Millisecond
+	indexIdleTimeout  = 60 * time.Second
+	indexStopGrace    = 5 * time.Second
+)
+
+var ErrIndexStalled = errors.New("Radar file indexing stopped making progress")
 
 type IndexedFile struct {
 	DocumentID  string `json:"documentId"`
@@ -49,7 +63,7 @@ type scanRequest struct {
 }
 
 func (k *Knowledge) EnsureIndex(ctx context.Context, repository, generation string) error {
-	_, err := invoke[scanRequest, profileResult](ctx, k, "index.ensure", scanRequest{collectionRequest{repository}, generation})
+	_, err := invokeIndex[scanRequest, profileResult](ctx, k, "index.ensure", scanRequest{collectionRequest{repository}, generation})
 	return err
 }
 
@@ -59,15 +73,22 @@ type inventoryRequest struct {
 }
 
 func (k *Knowledge) Inventory(ctx context.Context, repository, after string) ([]IndexRecord, error) {
-	result, err := invoke[inventoryRequest, struct {
+	result, err := invokeIndex[inventoryRequest, struct {
 		Files []IndexRecord `json:"files"`
 	}](ctx, k, "index.inventory", inventoryRequest{collectionRequest{repository}, after})
 	return result.Files, err
 }
 
+// A short scan RPC can still be waiting on model readiness or SQLite. Losing
+// its response leaves that child's serial knowledge slot in an unknown state.
+func invokeIndex[In, Out any](ctx context.Context, k *Knowledge, method string, params In) (Out, error) {
+	return invokeKnowledge[In, Out](ctx, k, method, params, true)
+}
+
 type replaceRequest struct {
 	scanRequest
 	IndexFile
+	Operation string `json:"operation"`
 }
 
 type changedChunks struct {
@@ -75,11 +96,122 @@ type changedChunks struct {
 }
 
 func (k *Knowledge) ReplaceFile(ctx context.Context, repository, generation string, file IndexFile) error {
+	return k.ReplaceFileWithProgress(ctx, repository, generation, file, nil)
+}
+
+type indexOperation struct {
+	Operation string `json:"operation"`
+}
+
+type indexStatus struct {
+	State string `json:"state"`
+	Done  int    `json:"done"`
+	Total int    `json:"total"`
+	Code  int    `json:"code"`
+}
+
+// ReplaceFileWithProgress waits for a single file job on its original child.
+// A restart is handled by a later scan using the durable file inventory.
+func (k *Knowledge) ReplaceFileWithProgress(ctx context.Context, repository, generation string, file IndexFile, report func(done, total int)) error {
 	if file.Boundaries == nil {
 		file.Boundaries = []int{}
 	}
-	_, err := invoke[replaceRequest, changedChunks](ctx, k, "index.replace", replaceRequest{scanRequest{collectionRequest{repository}, generation}, file})
+	operation := indexOperation{rand.Text()}
+	start, err := json.Marshal(replaceRequest{scanRequest{collectionRequest{repository}, generation}, file, operation.Operation})
+	if err != nil || len(start) > maxFrame-256 {
+		return &RemoteError{Code: -32602}
+	}
+	child, err := k.manager.ready(ctx)
+	if err != nil {
+		return err
+	}
+	control, _ := json.Marshal(operation)
+	// Keep the normal RPC budget. A stuck child must also respond promptly to controls.
+	requestTimeout := min(k.manager.cfg.RequestTimeout, indexStopGrace)
+	call := func(parent context.Context, method string, body json.RawMessage) (indexStatus, error) {
+		rpc, cancel := context.WithTimeout(parent, requestTimeout)
+		defer cancel()
+		var status indexStatus
+		err := child.call(rpc, method, body, &status)
+		return status, err
+	}
+	status, err := call(ctx, "index.start", start)
+	if err != nil {
+		var remote *RemoteError
+		if errors.As(err, &remote) && (remote.Code == -32002 || remote.Code == -32602) {
+			return err // The request was rejected before a job was created.
+		}
+	}
+	drained := false
+	defer func() {
+		if drained {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.Background(), indexStopGrace)
+		defer cancel()
+		stopped, stopErr := call(cleanup, "index.cancel", control)
+		for stopErr == nil && stopped.State == "running" && waitIndexPoll(cleanup) == nil {
+			stopped, stopErr = call(cleanup, "index.status", control)
+		}
+		switch stopped.State {
+		case "missing", "complete", "failed", "canceled":
+			if stopErr == nil {
+				return
+			}
+		}
+		select {
+		case <-child.done:
+			// Shutdown or a transport failure already ended this child.
+		default:
+			// A native inference call may not return after cancellation.
+			child.fail(ErrExited, true)
+		}
+	}()
+	idleUntil := time.Now().Add(indexIdleTimeout)
+	lastDone, lastTotal := -1, -1
+	for err == nil {
+		if status.Total < 0 || status.Total > 64 || status.Done < 0 || status.Done > status.Total ||
+			status.Done < lastDone || (lastTotal > 0 && status.Total != lastTotal) {
+			return ErrProtocol
+		}
+		if status.Done != lastDone || status.Total != lastTotal {
+			lastDone, lastTotal = status.Done, status.Total
+			idleUntil = time.Now().Add(indexIdleTimeout)
+			if report != nil {
+				report(lastDone, lastTotal)
+			}
+		}
+		switch status.State {
+		case "complete":
+			drained = true
+			if status.Done != status.Total {
+				return ErrProtocol
+			}
+			return nil
+		case "failed":
+			drained = true
+			return &RemoteError{Code: status.Code}
+		case "canceled":
+			drained = true
+			return context.Canceled
+		case "running":
+		default:
+			return ErrProtocol
+		}
+		if time.Now().After(idleUntil) {
+			return ErrIndexStalled
+		}
+		if err = waitIndexPoll(ctx); err == nil {
+			status, err = call(ctx, "index.status", control)
+		}
+	}
 	return err
+}
+
+func waitIndexPoll(ctx context.Context) error {
+	timer := time.NewTimer(indexPollInterval)
+	defer timer.Stop()
+	return wait(ctx, timer.C)
 }
 
 type removeFileRequest struct {
@@ -91,7 +223,7 @@ type removeFileRequest struct {
 }
 
 func (k *Knowledge) RemoveFile(ctx context.Context, repository, generation, root string, file IndexedFile, observations []PruneObservation) error {
-	_, err := invoke[removeFileRequest, changedChunks](ctx, k, "index.remove",
+	_, err := invokeIndex[removeFileRequest, changedChunks](ctx, k, "index.remove",
 		removeFileRequest{scanRequest{collectionRequest{repository}, generation}, file.DocumentID, file.Fingerprint, root, observations})
 	return err
 }

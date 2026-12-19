@@ -1,7 +1,10 @@
 // Package llm defines the provider-independent model contract.
 package llm
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+)
 
 type Role string
 
@@ -25,6 +28,13 @@ type ToolCall struct {
 	ID        string
 	Name      string
 	Arguments json.RawMessage
+}
+
+// ValidToolArguments reports whether arguments can be replayed as a JSON object.
+// It does not replace the executor's schema or permission checks.
+func ValidToolArguments(raw json.RawMessage) bool {
+	value := bytes.TrimSpace(raw)
+	return len(value) != 0 && value[0] == '{' && json.Valid(raw)
 }
 
 // ToolDefinition describes a callable tool and its input schema.

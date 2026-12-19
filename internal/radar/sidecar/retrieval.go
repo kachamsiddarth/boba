@@ -5,9 +5,48 @@ import "context"
 const CandidateCeiling = 24
 
 type RetrievalFilter struct {
-	Path       *string `json:"path,omitempty"`
-	Language   *string `json:"language,omitempty"`
-	DocumentID *string `json:"documentId,omitempty"`
+	Path          *string `json:"path,omitempty"`
+	Language      *string `json:"language,omitempty"`
+	DocumentID    *string `json:"documentId,omitempty"`
+	OmitDismissed bool    `json:"omitDismissed,omitempty"`
+}
+
+type PinPage struct {
+	References []Candidate `json:"references"`
+	More       bool        `json:"more"`
+}
+
+type RepositoryStat struct {
+	RepositoryID string `json:"repositoryId"`
+	Files        int    `json:"files"`
+}
+
+func (k *Knowledge) RepositoryStats(ctx context.Context, repositories []string) ([]RepositoryStat, error) {
+	type request struct {
+		Repositories []string `json:"repositories"`
+	}
+	type response struct {
+		Repositories []RepositoryStat `json:"repositories"`
+	}
+	result, err := invoke[request, response](ctx, k, "index.repos", request{repositories})
+	return result.Repositories, err
+}
+
+func (k *Knowledge) SetPreference(ctx context.Context, action string, candidate Candidate) error {
+	type request struct {
+		Action    string    `json:"action"`
+		Candidate Candidate `json:"candidate"`
+	}
+	_, err := invoke[request, healthResult](ctx, k, "index.preference", request{action, candidate})
+	return err
+}
+
+func (k *Knowledge) Pins(ctx context.Context, repositories []string, offset int) (PinPage, error) {
+	type request struct {
+		Repositories []string `json:"repositories"`
+		Offset       int      `json:"offset"`
+	}
+	return invoke[request, PinPage](ctx, k, "index.pins", request{repositories, offset})
 }
 
 type CandidateKey struct {

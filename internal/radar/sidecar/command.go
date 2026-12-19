@@ -2,11 +2,19 @@ package sidecar
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+)
+
+var (
+	ErrBundle         = errors.New("bundled Radar sidecar is unavailable or invalid")
+	ErrNodeNotOnPATH  = errors.New("Node.js was not found on PATH")
+	ErrNodeExecutable = errors.New("Radar Node executable is unavailable or invalid")
+	ErrEntrypoint     = errors.New("compiled Radar sidecar entrypoint is unavailable or invalid")
 )
 
 // Command contains validated executable and entrypoint paths.
@@ -23,7 +31,7 @@ func Development(node, entry string) (Command, error) {
 		var err error
 		node, err = exec.LookPath("node")
 		if err != nil {
-			return Command{}, errors.New("Node.js was not found on PATH")
+			return Command{}, fmt.Errorf("%w: %w", ErrNodeNotOnPATH, err)
 		}
 	} else if !filepath.IsAbs(node) {
 		return Command{}, errors.New("the development Node path must be absolute")
@@ -35,11 +43,11 @@ func Development(node, entry string) (Command, error) {
 // bobaExecutable should be the path returned by os.Executable.
 func Bundled(bobaExecutable string) (Command, error) {
 	if !filepath.IsAbs(bobaExecutable) {
-		return Command{}, errors.New("Boba executable path must be absolute")
+		return Command{}, fmt.Errorf("%w: Boba executable path must be absolute", ErrBundle)
 	}
 	path, err := filepath.EvalSymlinks(bobaExecutable)
 	if err != nil {
-		return Command{}, errors.New("Boba executable path is unavailable")
+		return Command{}, fmt.Errorf("%w: %w", ErrBundle, err)
 	}
 	root := filepath.Join(filepath.Dir(path), "radar")
 	node := "node"
@@ -48,12 +56,12 @@ func Bundled(bobaExecutable string) (Command, error) {
 	}
 	cmd, err := resolve(filepath.Join(root, node), filepath.Join(root, "dist", "index.js"))
 	if err != nil {
-		return Command{}, err
+		return Command{}, fmt.Errorf("%w: %w", ErrBundle, err)
 	}
 	for _, path := range []string{cmd.executable, cmd.entry} {
 		rel, err := filepath.Rel(root, path)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-			return Command{}, errors.New("Radar sidecar bundle path escapes the installation")
+			return Command{}, fmt.Errorf("%w: bundle path escapes the installation", ErrBundle)
 		}
 	}
 	return cmd, nil
@@ -61,13 +69,19 @@ func Bundled(bobaExecutable string) (Command, error) {
 
 func resolve(node, entry string) (Command, error) {
 	executable, info, err := regular(node)
-	if err != nil || (runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(executable), ".exe")) ||
+	if err != nil {
+		return Command{}, fmt.Errorf("%w: %w", ErrNodeExecutable, err)
+	}
+	if (runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(executable), ".exe")) ||
 		(runtime.GOOS != "windows" && info.Mode().Perm()&0111 == 0) {
-		return Command{}, errors.New("Radar Node executable is unavailable or invalid")
+		return Command{}, ErrNodeExecutable
 	}
 	script, _, err := regular(entry)
-	if err != nil || filepath.Ext(script) != ".js" {
-		return Command{}, errors.New("compiled Radar sidecar entrypoint is unavailable")
+	if err != nil {
+		return Command{}, fmt.Errorf("%w: %w", ErrEntrypoint, err)
+	}
+	if filepath.Ext(script) != ".js" {
+		return Command{}, ErrEntrypoint
 	}
 	return Command{executable: executable, entry: script, args: []string{script}}, nil
 }

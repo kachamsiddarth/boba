@@ -96,7 +96,14 @@ func TestAgentWithValidatedTools(t *testing.T) {
 					}
 					return llm.Response{Message: assistant}, nil
 				case 2:
-					if len(req.Messages) != 2+len(tt.calls) || !reflect.DeepEqual(req.Messages[1], assistant) {
+					wantAssistant := assistant
+					wantAssistant.ToolCalls = append([]llm.ToolCall(nil), tt.calls...)
+					for i, call := range wantAssistant.ToolCalls {
+						if call.ID == "c" {
+							wantAssistant.ToolCalls[i].Arguments = json.RawMessage(`{}`)
+						}
+					}
+					if len(req.Messages) != 2+len(tt.calls) || !reflect.DeepEqual(req.Messages[1], wantAssistant) {
 						t.Fatalf("history=%+v", req.Messages)
 					}
 					for i, result := range req.Messages[2:] {

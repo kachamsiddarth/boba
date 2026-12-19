@@ -14,11 +14,16 @@ import (
 
 var knowledgeMethods = [...]string{"knowledge.capabilities", "embedding.profile", "embedding.health", "embedding.documents", "embedding.query",
 	"storage.health", "storage.ensure", "storage.put", "storage.get", "storage.search", "storage.deleteDocument",
-	"index.ensure", "index.inventory", "index.replace", "index.remove", "index.spans", "index.rank", "index.bodies"}
+	"index.ensure", "index.inventory", "index.remove", "index.spans", "index.rank", "index.bodies",
+	"index.preference", "index.pins", "index.repos", "index.start", "index.status", "index.cancel"}
 
-var ErrKnowledgeDisabled = errors.New("Radar knowledge engine has not been configured")
+var (
+	ErrKnowledgeDisabled = errors.New("Radar knowledge engine has not been configured")
+	ErrKnowledgeConfig   = errors.New("invalid Radar knowledge configuration")
+)
 
 var knowledgeErrors = map[int]string{
+	-32002: "Radar knowledge engine busy",
 	-32100: "Radar knowledge engine unavailable",
 	-32101: "local Ollama unavailable",
 	-32102: "Ollama model missing; run ollama pull nomic-embed-text explicitly",
@@ -157,6 +162,10 @@ type Match struct {
 }
 
 func invoke[In, Out any](ctx context.Context, k *Knowledge, method string, params In) (Out, error) {
+	return invokeKnowledge[In, Out](ctx, k, method, params, false)
+}
+
+func invokeKnowledge[In, Out any](ctx context.Context, k *Knowledge, method string, params In, stopOnTimeout bool) (Out, error) {
 	var result Out
 	body, err := json.Marshal(params)
 	if err != nil || len(body) > maxFrame-256 {
@@ -169,6 +178,9 @@ func invoke[In, Out any](ctx context.Context, k *Knowledge, method string, param
 	ctx, cancel := context.WithTimeout(ctx, k.manager.cfg.RequestTimeout)
 	defer cancel()
 	err = child.call(ctx, method, body, &result)
+	if stopOnTimeout && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+		child.fail(ErrExited, true)
+	}
 	return result, err
 }
 

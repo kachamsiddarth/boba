@@ -25,8 +25,59 @@ local directories. A root can be a checkout or a directory containing checkouts.
    Cancel the context to stop. A second run on the same service is rejected
    while indexing is active.
 
-There is no automatic discovery, background watcher, new CLI command, or TUI
-action. Existing Boba runs continue to work with Radar disabled.
+Existing Boba runs continue to work with Radar disabled. Discovery and indexing
+run on request.
+
+## Use Radar in the TUI
+
+Build the compiled sidecar as described in the [sidecar setup guide](RADAR_SIDECAR.md).
+With Ollama and the local Nomic model already installed, start Boba from the
+source checkout with explicit repository roots:
+
+```powershell
+$repoRoot = (Resolve-Path .).Path
+go run ./cmd/boba tui --radar-root $repoRoot --radar-entry .\radar-sidecar\dist\index.js
+```
+
+Repeat `--radar-root` for additional directories. When launching with `go run`
+from a source checkout, pass `--radar-entry` as shown above. Without it, Boba
+looks for a packaged sidecar beside the running Boba executable. A Node.js
+installation on PATH and a compiled entrypoint in the checkout are used only
+when you select that entrypoint explicitly. To select Transformers.js, pass
+`--radar-provider transformers --radar-model-dir <absolute-model-directory>`.
+Both providers use locally installed assets. Radar requires the existing GitHub
+connection as an activation prerequisite. Use `/github connect` first if needed.
+Discovery itself reads the local roots and supports checkouts without a GitHub
+remote. The TUI reports separate diagnostics for setup, authentication, root,
+and sidecar failures.
+
+| Command | Behavior |
+| --- | --- |
+| `/radar`, `/radar help` | Show commands and opt-in instructions. |
+| `/radar status` | Show current indexing state, repository ID, and progress counts. |
+| `/radar repos` | Discover checkouts and show registration and indexed file counts. |
+| `/radar register <repository-id>` | Approve one checkout from the discovery list for this TUI session. |
+| `/radar refresh` | Index all registered checkouts. Committed unchanged files are reused. |
+| `/radar pause` | Stop the active scan and report paused once the worker and sidecar are idle. |
+| `/radar resume` | Start an incremental scan after a confirmed pause. |
+| `/radar cancel` | Stop the active scan. Completed file transactions remain usable. |
+| `/radar search <query>` | Display ranked matches with short excerpts. |
+| `/radar inspect <id>` | Check freshness again and display the complete indexed excerpt and provenance. |
+| `/radar pin <id>`, `/radar unpin <id>` | Save or remove a result reference. |
+| `/radar pins [offset]` | Show saved pins for the registered repositories, eight at a time. |
+| `/radar dismiss <id>` | Hide this exact file snapshot and chunk from later TUI searches. |
+
+Pins and dismissals share Radar's existing SQLite database. Each preference
+stores a repository, path, chunk ID, and file fingerprint, along with the
+original search score and line range. Preferences contain no extra copy of
+the snippet. Pinning twice is idempotent. Dismissing a pinned result removes
+its pin while retaining the indexed chunk. A changed file can surface as a
+new result. Stale pins show an ID for removal and withhold the excerpt.
+Register the same checkout again after restarting to view its pins. The
+preference limit is 1,024 references per local Radar database.
+
+Radar output stays in the TUI. Pins do not enter agent requests.
+Agent-context injection is reserved for Phase 6.
 
 ## File selection and limits
 
@@ -49,7 +100,9 @@ SQLite stores plaintext chunks and should be treated as sensitive.
 | Traversal | 20,000 entries per walk and depth 24 |
 | File indexing | 2,000 discovered file entries per run and 8 KiB per file |
 | Chunking | 448 UTF-8 bytes per chunk and up to 64 chunks per file |
-| Run duration | 5 minutes, with the caller's earlier deadline honored |
+| Run lifetime | Caller cancellation or deadline, with no fixed scan-wide deadline |
+| Active file job | Stops after 60 seconds without chunk progress |
+| File job control RPCs | Up to 5 seconds each, or the configured RPC timeout if shorter |
 
 Go AST declarations and Markdown headings written with `#` serve as chunk
 boundaries. Markdown headings inside fenced code blocks are ignored. Supported text uses a
@@ -63,6 +116,21 @@ with the active local provider. A file replacement commits all its chunks and
 its fingerprint in one SQLite transaction. A canceled or failed replacement
 leaves the prior committed version usable. A restart reuses completed work and
 reprocesses only files whose committed fingerprints differ.
+
+Go starts one file job in the sidecar and polls its operation ID for chunk
+progress. The TUI shows chunk counts while that file is in progress. A job
+can take longer than an individual RPC as long as embedding proceeds. Ollama
+still has a 20-second limit per HTTP call. Short sidecar operations such as
+preparing the index and reading its inventory retain their request deadlines.
+If one of those requests loses its response to cancellation or timeout, Boba
+stops the child so the next scan can start with a free knowledge engine.
+
+Pause and cancel stop the scan and request cancellation of the active file.
+If the child does not settle within five seconds, Boba stops that child.
+The TUI can restart it within the configured restart budget on a later
+request. Operation IDs live in the child. After a restart, SQLite fingerprints
+determine what to resume. If cancellation races with a completed transaction,
+the whole file may already be committed.
 
 Stale chunks for deleted or newly excluded files are removed after a complete
 scan with successful file writes. Go rechecks the path and current ignore rules
@@ -109,9 +177,8 @@ Callers can request up to 12 results and 8,192 bytes. Chunks that cannot fit are
 skipped whole and counted in the budget omissions.
 
 Retrieval is local and opens SQLite read-only. Searching an empty index does
-not create a database. Snippets are untrusted data for the caller.
-This API does not send snippets to the agent or introduce a TUI action. Build
-the Go application and sidecar together when upgrading.
+not create a database. Snippets are untrusted data for the caller. Build the
+Go application and sidecar together when upgrading.
 
 ## Windows integration tests
 

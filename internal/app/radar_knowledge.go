@@ -8,6 +8,8 @@ import (
 	"boba/internal/radar/sidecar"
 )
 
+var ErrRadarGitHubRequired = errors.New("Radar requires a valid GitHub connection")
+
 // RadarKnowledge exposes typed, explicitly enabled local diagnostics.
 func (a *Application) RadarKnowledge() (*sidecar.Knowledge, error) {
 	if a.radarSidecar == nil {
@@ -24,7 +26,7 @@ func (a *Application) NewRadarIndexer(ctx context.Context, roots []string) (*ind
 		return nil, err
 	}
 	if _, _, _, err := a.GitHubStatus(ctx); err != nil {
-		return nil, errors.New("Radar requires a valid GitHub connection; check /github status")
+		return nil, errors.Join(ErrRadarGitHubRequired, err)
 	}
 	return indexing.New(roots, knowledge)
 }

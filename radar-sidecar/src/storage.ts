@@ -16,12 +16,13 @@ export interface ChunkInfo extends Omit<Chunk, "content"> {
 }
 export interface Filter { documentId?: string; repositoryId?: string; label?: string }
 type Row = ChunkInfo & { vector: Uint8Array };
-export interface RetrievalFilter { path?: string; language?: string; documentId?: string }
+export interface RetrievalFilter { path?: string; language?: string; documentId?: string; omitDismissed?: boolean }
 export interface Candidate {
   repositoryId: string; path: string; chunkId: string; fingerprint: string; language: string;
   startLine: number; endLine: number; score: number;
 }
 export type CandidateKey = Pick<Candidate, "repositoryId" | "chunkId" | "fingerprint">;
+export type Preference = "pin" | "unpin" | "dismiss";
 export const candidateCeiling = 24;
 const columns = "id, document_id AS documentId, repository_id AS repositoryId, source_path AS sourcePath, chunk_index AS [index], label, profile_id AS profileId, content_hash AS contentHash, created_at AS createdAt, updated_at AS updatedAt";
 const applicationID = 0x424f4252;
@@ -44,13 +45,20 @@ function ascending(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function indexedSelection(repositories: string[], filter: RetrievalFilter) {
+function hasPreferences(db: DatabaseSync): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='radar_preferences'").get() !== undefined;
+}
+
+function indexedSelection(db: DatabaseSync, repositories: string[], filter: RetrievalFilter) {
   return {
     sql: `
       FROM chunks c JOIN indexed_files f ON f.collection=c.collection AND f.document_id=c.document_id
       WHERE c.collection IN (${repositories.map(() => "?").join(",")})
         AND (? IS NULL OR f.source_path=?) AND (? IS NULL OR f.language=?)
         AND (? IS NULL OR f.document_id=?)
+        ${filter.omitDismissed && hasPreferences(db) ? `AND NOT EXISTS (
+          SELECT 1 FROM radar_preferences p WHERE p.repository=c.collection AND p.chunk=c.id
+            AND p.fingerprint=f.fingerprint AND p.kind='dismiss')` : ""}
     `,
     args: [...repositories, filter.path ?? null, filter.path ?? null, filter.language ?? null, filter.language ?? null,
       filter.documentId ?? null, filter.documentId ?? null],
@@ -330,14 +338,16 @@ export class Storage {
   }
 
   hasIndexedCandidates(repositories: string[], filter: RetrievalFilter): boolean {
-    const {sql, args} = indexedSelection(repositories, filter);
-    return this.readIndexed(false, (db) => db.prepare(`SELECT 1 ${sql} LIMIT 1`).get(...args) !== undefined);
+    return this.readIndexed(false, (db) => {
+      const {sql, args} = indexedSelection(db, repositories, filter);
+      return db.prepare(`SELECT 1 ${sql} LIMIT 1`).get(...args) !== undefined;
+    });
   }
 
   indexedCandidates(repositories: string[], profile: Profile, vector: string, filter: RetrievalFilter) {
     const query = parseVector(vector);
-    const {sql, args} = indexedSelection(repositories, filter);
     return this.readIndexed({ candidates: [] as Candidate[], candidateCeilingReached: false }, (db) => {
+      const {sql, args} = indexedSelection(db, repositories, filter);
       const rows = db.prepare(`
         SELECT c.collection AS repositoryId, f.source_path AS path, c.id AS chunkId,
           f.fingerprint, f.language, c.start_line AS startLine, c.end_line AS endLine, c.vector
@@ -372,5 +382,45 @@ export class Storage {
         return { content: row.content, contentHash: row.contentHash };
       }) };
     });
+  }
+
+  setPreference(kind: Preference, reference: Candidate) {
+    return this.write((db) => {
+      db.exec(`CREATE TABLE IF NOT EXISTS radar_preferences(
+        repository TEXT NOT NULL, chunk TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('pin','dismiss')), reference TEXT NOT NULL,
+        PRIMARY KEY(repository,chunk,fingerprint)) STRICT`);
+      const tuple = [reference.repositoryId, reference.chunkId, reference.fingerprint];
+      if (kind === "unpin") {
+        db.prepare("DELETE FROM radar_preferences WHERE repository=? AND chunk=? AND fingerprint=? AND kind='pin'").run(...tuple);
+      } else {
+        if (!db.prepare("SELECT 1 FROM radar_preferences WHERE repository=? AND chunk=? AND fingerprint=?").get(...tuple) &&
+          Number(db.prepare("SELECT count(*) AS count FROM radar_preferences").get()?.count) >= 1024) throw new KnowledgeError(-32109);
+        db.prepare(`INSERT INTO radar_preferences VALUES (?,?,?,?,?)
+          ON CONFLICT(repository,chunk,fingerprint) DO UPDATE SET kind=excluded.kind,reference=excluded.reference`)
+          .run(...tuple,kind,JSON.stringify(reference));
+      }
+      return {status:"ok"} as const;
+    });
+  }
+
+  pins(repositories: string[], offset: number) {
+    return this.readIndexed({ references: [] as Candidate[], more: false }, (db) => {
+      if (!hasPreferences(db)) return {references: [], more: false};
+      const rows = db.prepare(`SELECT reference FROM radar_preferences WHERE kind='pin'
+        AND repository IN (${repositories.map(() => "?").join(",")})
+        ORDER BY repository,chunk,fingerprint LIMIT 9 OFFSET ?`).all(...repositories,offset);
+      return {references: rows.slice(0,8).map(row => JSON.parse(String(row.reference)) as Candidate), more: rows.length > 8};
+    });
+  }
+
+  repositoryStats(repositories: string[]) {
+    return this.readIndexed({repositories: [] as Record<string, unknown>[]}, (db) => ({
+      repositories: db.prepare(`
+        SELECT r.collection AS repositoryId, COUNT(f.document_id) AS files
+        FROM indexed_repositories r LEFT JOIN indexed_files f ON f.collection=r.collection
+        WHERE r.collection IN (${repositories.map(() => "?").join(",")})
+        GROUP BY r.collection ORDER BY r.collection`).all(...repositories),
+    }));
   }
 }

@@ -2,6 +2,7 @@ package llm
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -13,6 +14,8 @@ var (
 	ErrTimeout        = errors.New("provider request timed out; check connectivity or increase llm.timeout")
 	ErrCanceled       = errors.New("provider request canceled")
 	ErrProvider       = errors.New("provider request failed")
+	// ErrToolGeneration means the provider rejected its own generated output.
+	ErrToolGeneration = fmt.Errorf("%w: the model could not produce a valid response or tool call", ErrInvalidRequest)
 )
 
 // ProviderError exposes safe diagnostics, never a provider body or transport error.

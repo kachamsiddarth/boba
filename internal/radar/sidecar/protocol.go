@@ -29,6 +29,8 @@ var (
 	ErrBusy         = errors.New("too many pending Radar sidecar requests")
 	ErrRestartLimit = errors.New("Radar sidecar restart limit reached")
 	ErrStartup      = errors.New("Radar sidecar could not start")
+	ErrLaunch       = errors.New("Radar child process launch failed")
+	ErrHandshake    = errors.New("Radar sidecar handshake failed")
 	ErrMethod       = errors.New("unsupported Radar sidecar request method")
 	idPattern       = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 )
