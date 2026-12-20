@@ -435,10 +435,7 @@ func TestEmptyCollectionsAndQueryFailures(t *testing.T) {
 }
 
 func TestVersionOneMonitorMigration(t *testing.T) {
-	s := testStore(t)
-	if _, err := s.db.Exec("ALTER TABLE monitor DROP COLUMN last_cycle; PRAGMA user_version=1"); err != nil {
-		t.Fatal(err)
-	}
+	s := legacyCapsuleTestStore(t, 1)
 	if _, err := s.db.Exec("INSERT INTO monitor VALUES(1, 'old-monitor', ?, 0, 0, 1, 1, 1)", time.Now().UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
