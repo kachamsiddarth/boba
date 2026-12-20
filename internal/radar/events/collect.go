@@ -314,9 +314,15 @@ func (s *Store) recordExecution(ctx context.Context, repo Repository, kind, comm
 		}
 		return result
 	}
-	before := dependencyState(ctx)
+	observe := ctx
+	if capture != nil && capture.options.ExecutionProfile == "agent_go" {
+		var cancel context.CancelFunc
+		observe, cancel = context.WithTimeout(ctx, time.Second)
+		defer cancel()
+	}
+	before := dependencyState(observe)
 	var branch, commit string
-	if observed, err := git.Observe(ctx, origin); err == nil {
+	if observed, err := git.Observe(observe, origin); err == nil {
 		branch = safeBranch(observed.Branch)
 		if len(observed.Commits) != 0 {
 			commit = observed.Commits[0]
@@ -325,10 +331,19 @@ func (s *Store) recordExecution(ctx context.Context, repo Repository, kind, comm
 	begin, id := s.now(), rand.Text()
 	event := func(suffix string, data Metadata) Event {
 		data.Command, data.Operation = command, id
+		if capture != nil {
+			data.Agent = capture.options.Agent
+		}
 		return Event{Repo: repo.ID, Kind: kind + "_" + suffix, At: s.now().UTC(), Source: "boba",
 			Branch: branch, Commit: commit, Fingerprint: digest(id + suffix), Data: data}
 	}
-	if err := s.append(ctx, repo.ID, []Event{event("STARTED", Metadata{})}, nil); err != nil {
+	prepare := ctx
+	if capture != nil && capture.options.ExecutionProfile == "agent_go" {
+		var cancel context.CancelFunc
+		prepare, cancel = context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+	}
+	if err := s.append(prepare, repo.ID, []Event{event("STARTED", Metadata{})}, nil); err != nil {
 		if capture != nil {
 			capture.options.warning("Radar could not record the execution start. Bug Capsule capture was skipped.")
 			return run(ctx)
@@ -349,7 +364,10 @@ func (s *Store) recordExecution(ctx context.Context, repo Repository, kind, comm
 		if errors.As(runErr, &exit) {
 			outcome, exitCode = "command returned a nonzero exit status", exit.ExitCode()
 		}
-		if ctx.Err() != nil {
+		if capture != nil && capture.execution.Outcome == CapsuleExecutionTimedOut {
+			outcome, exitCode = "command timed out", -1
+		} else if (capture == nil && ctx.Err() != nil) ||
+			(capture != nil && capture.execution.Outcome == CapsuleExecutionCanceled) {
 			outcome, exitCode = "command canceled", -1
 		}
 	}

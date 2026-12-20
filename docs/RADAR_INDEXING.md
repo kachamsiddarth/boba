@@ -332,6 +332,18 @@ Its execution uses the same operation ID as the Radar start and failure
 events. Passing, canceled, timed-out, and failed-to-launch commands do not
 produce capsules.
 
+The same capture path records approved coding-agent `run_tests`, `run_build`,
+and the Go presets in `run_command` when the agent workspace is a configured
+Radar repository and execution collection is on. These executions use the
+`agent_go` profile to keep recovery matching separate from interactive Radar
+commands with different process environments. Capsule execution details and
+execution events include the local agent run ID, tool name, and a run-scoped
+fingerprint of the provider call ID when available. The operation ID remains the identity
+of the recorded process. A resumed turn keeps its run ID and prior tool
+results. Radar stores the correlation in the existing provenance JSON.
+The tool result includes the capsule ID after the capsule is saved, and
+also keeps the original command output and exit status.
+
 The command still writes its original output to the existing destination.
 The capsule stores separate, bounded, redacted stdout and stderr excerpts.
 Capture preserves ordering within each stream. The relative ordering between

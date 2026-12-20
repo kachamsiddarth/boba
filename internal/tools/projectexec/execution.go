@@ -34,7 +34,7 @@ type runner struct {
 
 // Recorder wraps the same command boundary used for the tool's live output.
 // It receives the approved Go subcommand and target used by the process.
-type Recorder func(ctx context.Context, action, target string, run func(context.Context) error) error
+type Recorder func(ctx context.Context, action, target string, run func(context.Context) error) (capsuleID string, err error)
 
 type executionTool struct {
 	runner
@@ -137,6 +137,7 @@ type result struct {
 	Stderr          string `json:"stderr"`
 	StdoutTruncated bool   `json:"stdout_truncated"`
 	StderrTruncated bool   `json:"stderr_truncated"`
+	RadarCapsuleID  string `json:"radar_capsule_id,omitempty"`
 }
 
 func (t executionTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -225,14 +226,21 @@ func (r runner) captureProcess(ctx context.Context, cmd *exec.Cmd, call invocati
 	var stdout, stderr streamCapture
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.WaitDelay = time.Second
-	run := func(ctx context.Context) error { return commandrun.Run(ctx, cmd) }
+	var processContextErr error
+	run := func(ctx context.Context) error {
+		var err error
+		err, processContextErr = commandrun.RunObserved(ctx, cmd)
+		return err
+	}
 	var err error
+	var capsuleID string
 	if call.action != "" && r.record != nil {
-		err = r.record(ctx, call.action, call.target, run)
+		capsuleID, err = r.record(ctx, call.action, call.target, run)
 	} else {
 		err = run(ctx)
 	}
-	out := processResult(ctx.Err(), err)
+	out := processResult(processContextErr, err)
+	out.RadarCapsuleID = capsuleID
 	out.Stdout, out.StdoutTruncated = stdout.finish(r.redact)
 	out.Stderr, out.StderrTruncated = stderr.finish(r.redact)
 	return out

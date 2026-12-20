@@ -174,14 +174,14 @@ func TestScopedRecoveryRequiresExactTestTarget(t *testing.T) {
 	s, _, failed, passed := recoveryFixture(t)
 	ctx := t.Context()
 	failed.OperationID = "scoped-failure"
-	failed.Arguments = []string{"test", "./pkg/..."}
+	failed.Arguments = []string{"test", "./internal/agent"}
 	failed.Provenance = []byte(`{"ExecutionProfile":"agent_go"}`)
 	c, err := s.CreateCapsule(ctx, "scoped failure", failed)
 	if err != nil {
 		t.Fatal(err)
 	}
 	passed.Provenance = failed.Provenance
-	for _, target := range []string{"./...", "./pkg", "./other/...", "./pkg/../pkg/..."} {
+	for _, target := range []string{"./...", "./internal/agent/...", "./internal/tools", "./internal/../internal/agent"} {
 		passed.Arguments = []string{"test", target}
 		if err := s.recordRecoveryCandidate(ctx, "TEST", passed); err != nil {
 			t.Fatal(err)

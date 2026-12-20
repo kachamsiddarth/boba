@@ -27,6 +27,19 @@ func TestCompletedToolResultsStayVisibleWhenProviderFails(t *testing.T) {
 	}
 }
 
+func TestFailedGoToolDisplaysSavedCapsuleAndOriginalDiagnostic(t *testing.T) {
+	m := newModel(t.Context(), nil, Settings{}, NewApproval(time.Second), nil)
+	m.Update(toolResultReceived{
+		Role: llm.RoleTool, ToolName: "run_build", ToolCallID: "build",
+		Content: `{"status":"failed","exit_code":1,"stderr":"undefined: fixture","radar_capsule_id":"CAPSULE123"}`,
+	})
+	if len(m.entries) != 1 || m.entries[0].label != "Tool error" ||
+		!strings.Contains(m.entries[0].text, "Radar recorded Bug Capsule CAPSULE123.") ||
+		!strings.Contains(m.entries[0].text, "undefined: fixture") {
+		t.Fatalf("capture feedback or diagnostic was lost: %+v", m.entries)
+	}
+}
+
 func TestRetryResumesTUITurnWithoutDuplicatingToolResult(t *testing.T) {
 	requests, executions := 0, 0
 	provider := tuiContinuationProvider(func(_ context.Context, req llm.Request) (llm.Response, error) {

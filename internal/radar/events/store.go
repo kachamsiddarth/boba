@@ -56,12 +56,13 @@ type Event struct {
 }
 
 type Metadata struct {
-	Paths      []string `json:"paths,omitempty"`
-	Operation  string   `json:"operation,omitempty"`
-	Command    string   `json:"command,omitempty"`
-	Outcome    string   `json:"outcome,omitempty"`
-	ExitCode   *int     `json:"exit_code,omitempty"`
-	DurationMS int64    `json:"duration_ms,omitempty"`
+	Paths      []string        `json:"paths,omitempty"`
+	Operation  string          `json:"operation,omitempty"`
+	Command    string          `json:"command,omitempty"`
+	Outcome    string          `json:"outcome,omitempty"`
+	ExitCode   *int            `json:"exit_code,omitempty"`
+	DurationMS int64           `json:"duration_ms,omitempty"`
+	Agent      *AgentExecution `json:"agent,omitempty"`
 }
 
 type Store struct {

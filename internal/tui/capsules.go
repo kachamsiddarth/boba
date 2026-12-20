@@ -254,6 +254,9 @@ func writeCapsuleExecution(out *strings.Builder, e app.CapsuleExecutionView) {
 		e.OperationID, e.Role, e.Outcome, exit, capsuleTimeLabel(e.StartedAt), capsuleTimeLabel(e.FinishedAt),
 		e.Executable, e.Arguments, e.WorkingDirectory, e.GitObservation, capsuleValue(e.Branch), capsuleValue(e.Commit),
 		e.DirtyState, capsuleValue(e.GoVersion), capsuleValue(e.OS), capsuleValue(e.Architecture))
+	if e.Agent != nil {
+		fmt.Fprintf(out, "Agent run %s · %s\nCall fingerprint %s\n\n", e.Agent.RunID, e.Agent.Tool, e.Agent.CallFingerprint)
+	}
 	if e.Role == "recovery candidate" {
 		out.WriteString("Passing execution evidence. Resolution requires your confirmation.\n\n")
 	}

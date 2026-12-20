@@ -458,7 +458,8 @@ func (m *model) addToolResult(message llm.Message) {
 	case "write_file", "edit_file", "create_directory", "run_tests", "run_build", "run_command":
 		var result struct {
 			Status, Path, Message, Stdout, Stderr string
-			ExitCode                              *int `json:"exit_code"`
+			ExitCode                              *int   `json:"exit_code"`
+			RadarCapsuleID                        string `json:"radar_capsule_id"`
 		}
 		if json.Unmarshal([]byte(message.Content), &result) == nil && result.Status != "" {
 			if result.Status != "ok" && result.Status != "passed" {
@@ -470,6 +471,9 @@ func (m *model) addToolResult(message llm.Message) {
 			}
 			if result.ExitCode != nil {
 				body += fmt.Sprintf(" · exit %d", *result.ExitCode)
+			}
+			if result.RadarCapsuleID != "" {
+				body += "\nRadar recorded Bug Capsule " + result.RadarCapsuleID + "."
 			}
 			if result.Message != "" {
 				body += "\n" + result.Message
