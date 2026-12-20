@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"boba/internal/app"
@@ -23,6 +24,7 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 	var radarContextBytes int
 	command := &cobra.Command{
 		Use: "tui", Short: "Open an interactive Boba conversation", Args: cobra.NoArgs,
+		Example: "  boba --config configs/boba.yaml tui",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if radarContextBytes < 1 || radarContextBytes > app.MaxRadarContextBytes {
 				return fmt.Errorf("--radar-context-bytes must be between 1 and %d", app.MaxRadarContextBytes)
@@ -30,15 +32,15 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 			in, inOK := cmd.InOrStdin().(*os.File)
 			out, outOK := cmd.OutOrStdout().(*os.File)
 			if !inOK || !outOK || !term.IsTerminal(int(in.Fd())) || !term.IsTerminal(int(out.Fd())) {
-				return fmt.Errorf("boba tui requires an interactive terminal")
+				return fmt.Errorf("TUI terminal setup failed. boba tui requires an interactive terminal. Run it directly without piping or redirecting input or output")
 			}
 			getenv, err := config.LoadDotEnv(".env", lookup)
 			if err != nil {
-				return err
+				return fmt.Errorf("load TUI environment: %w", err)
 			}
 			cfg, err := config.Load(*configPath, getenv, *logLevel)
 			if err != nil {
-				return err
+				return fmt.Errorf("load TUI configuration: %w", err)
 			}
 			// Keep application logs from writing over the active terminal screen.
 			var options []app.Option
@@ -51,15 +53,24 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 					defer radar.Shutdown(context.Background())
 				}
 			}
-			application, err := app.New(cfg, io.Discard, options...)
+			var logs io.Writer = io.Discard
+			if strings.EqualFold(cfg.Logging.Level, "debug") {
+				diagnostics := &tuiProviderLog{}
+				logs = diagnostics
+				defer diagnostics.flush(cmd.ErrOrStderr())
+			}
+			application, err := app.New(cfg, logs, options...)
 			if err != nil {
-				return err
+				return fmt.Errorf("initialize TUI application: %w", err)
 			}
 			approval := tui.NewApproval(approvalTimeout)
 			service, startupErr := application.BuildRunService(cfg.LLM, getenv, nil, approval)
+			if service != nil {
+				defer service.Close()
+			}
 			workspace, err := cfg.Workspace.ResolveRoot()
 			if err != nil {
-				return err
+				return fmt.Errorf("resolve TUI workspace: %w", err)
 			}
 			settings := tui.Settings{Workspace: workspace, LogLevel: cfg.Logging.Level, ContextEnabled: cfg.Context != nil, OpenBrowser: openBrowser}
 			settings.RadarContextBytes = radarContextBytes
@@ -93,9 +104,11 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 				settings.ContextReserve = cfg.Context.ResponseTokenReserve
 			}
 			if service == nil {
+				if startupErr != nil {
+					startupErr = fmt.Errorf("initialize TUI chat: %w", startupErr)
+				}
 				return tui.Run(cmd.Context(), in, out, nil, settings, approval, startupErr, application)
 			}
-			defer service.Close()
 			return tui.Run(cmd.Context(), in, out, service, settings, approval, startupErr, application)
 		},
 	}

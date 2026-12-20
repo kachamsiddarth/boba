@@ -25,6 +25,16 @@ permissions:
   tools:
     calculator: require_approval
     read_file: allow
+    # Opt in to coding tools for a trusted workspace by uncommenting these rules.
+    # list_directory: allow
+    # file_info: allow
+    # search_files: allow
+    # write_file: require_approval
+    # edit_file: require_approval
+    # create_directory: require_approval
+    # run_tests: require_approval
+    # run_build: require_approval
+    # run_command: require_approval
     git_status: allow
     git_diff: allow
     # github_list_repositories: allow

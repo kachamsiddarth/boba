@@ -136,6 +136,16 @@ func (s *RunService) ContinueWithReference(ctx context.Context, history []llm.Me
 	return s.agent.ContinueWithReference(ctx, history, message, reference)
 }
 
+// Resume continues the same in-process turn after a provider failure.
+func (s *RunService) Resume(ctx context.Context, paused *agent.PausedTurn) (llm.Response, []llm.Message, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return llm.Response{}, nil, errors.New("run service closed")
+	}
+	return s.agent.Resume(ctx, paused)
+}
+
 // ToolDefinitions lists definitions that are currently available for provider
 // discovery. Approval-required tools are included; the executor still prompts.
 func (s *RunService) ToolDefinitions() []llm.ToolDefinition {

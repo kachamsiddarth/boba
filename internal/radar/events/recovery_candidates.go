@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"boba/internal/commandrun"
 )
 
 func (s *Store) savePassedCapture(ctx context.Context, kind string, capture *commandCapture) {
@@ -32,11 +34,16 @@ func recoveryRunner(kind string, e CapsuleExecution) string {
 	}
 	switch kind {
 	case "TEST":
-		if slices.Equal(e.Arguments, []string{"test", "./..."}) {
-			return "Go test"
+		if len(e.Arguments) == 2 && e.Arguments[0] == "test" {
+			if _, valid := commandrun.GoTestDirectory(e.Arguments[1]); valid {
+				return "Go test"
+			}
 		}
 	case "BUILD":
 		args := e.Arguments
+		if slices.Equal(args, []string{"build", "./..."}) {
+			return "Go build"
+		}
 		if len(args) == 0 || args[0] != "build" {
 			return ""
 		}
@@ -85,7 +92,9 @@ func (s *Store) recordRecoveryCandidate(ctx context.Context, kind string, passed
  FROM capsules c JOIN capsule_executions e ON e.capsule_id=c.id AND e.operation=c.origin_operation
  WHERE c.repo=? AND c.status IN ('OPEN','INVESTIGATING') AND e.outcome='FAILED' AND e.exit_code>0
  AND e.executable=? AND e.arguments=? AND e.directory=? AND e.finished_at<=?
- LIMIT 2`, passed.RepositoryID, passed.Executable, arguments, passed.WorkingDirectory, passed.StartedAt.UnixMilli())
+ AND coalesce(json_extract(e.provenance,'$.ExecutionProfile'),'')=
+     coalesce(json_extract(?,'$.ExecutionProfile'),'')
+ LIMIT 2`, passed.RepositoryID, passed.Executable, arguments, passed.WorkingDirectory, passed.StartedAt.UnixMilli(), provenance)
 	if err != nil {
 		return ErrStore
 	}

@@ -62,6 +62,9 @@ func (s *Store) Correlate(ctx context.Context, repo string) error {
 		case "DEPENDENCY_CHANGED":
 			dependencies[event.Branch] = event
 		case "TEST_PASSED":
+			if strings.Contains(event.Data.Command, redacted) {
+				continue
+			}
 			failed, ok := testFailures[testKey]
 			commit, sameBranch := commits[branchKey]
 			if !ok || !sameBranch || failed.commit.Commit == commit.Commit ||
@@ -93,7 +96,7 @@ func (s *Store) Correlate(ctx context.Context, repo string) error {
 				}
 			}
 			commit, ok := commits[branchKey]
-			if event.Kind != "TEST_FAILED" || !ok || !within(commit, event, 24*time.Hour) {
+			if event.Kind != "TEST_FAILED" || strings.Contains(event.Data.Command, redacted) || !ok || !within(commit, event, 24*time.Hour) {
 				continue
 			}
 			testFailures[testKey] = associated{event, commit}

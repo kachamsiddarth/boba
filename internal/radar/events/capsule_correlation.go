@@ -149,6 +149,7 @@ func compareRelationshipProvenance(e *RelationshipEvidence, x, y CapsuleExecutio
 	_ = json.Unmarshal(x.Provenance, &before)
 	_ = json.Unmarshal(y.Provenance, &after)
 	for _, property := range []struct{ name, a, b string }{
+		{"execution profile", before.ExecutionProfile, after.ExecutionProfile},
 		{"revision", x.Commit, y.Commit},
 		{"branch", x.Branch, y.Branch},
 		{"dirty state", knownDirtyState(x.DirtyState), knownDirtyState(y.DirtyState)},

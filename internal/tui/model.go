@@ -3,6 +3,7 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"boba/internal/agent"
 	"boba/internal/app"
 	"boba/internal/contextusage"
 	"boba/internal/customtools"
@@ -45,6 +47,10 @@ type Settings struct {
 type Runtime interface {
 	Continue(context.Context, []llm.Message, string) (llm.Response, []llm.Message, error)
 	ToolAvailability() ([]tools.ToolAvailability, error)
+}
+
+type resumableRuntime interface {
+	Resume(context.Context, *agent.PausedTurn) (llm.Response, []llm.Message, error)
 }
 
 // ToolManager is shared with the CLI and remains available without an LLM.
@@ -89,6 +95,8 @@ func (a *Approval) RequestApproval(ctx context.Context, req permissions.Approval
 }
 
 type toolStarted string
+type toolResultReceived llm.Message
+type providerRetry llm.RetryNotice
 type turnDone struct {
 	response llm.Response
 	turn     []llm.Message
@@ -103,42 +111,44 @@ type toolManagementDone struct {
 type entry struct{ label, text string }
 
 type model struct {
-	ctx             context.Context
-	runtime         Runtime
-	toolManager     ToolManager
-	settings        Settings
-	approval        *Approval
-	worker          sync.WaitGroup
-	cancelTurn      context.CancelFunc
-	pending         *approvalPrompt
-	startupErr      error
-	history         []llm.Message
-	entries         []entry
-	input           []rune
-	cursor, turns   int
-	width, height   int
-	activity        string
-	conversation    viewport
-	browsing        bool
-	hideSuggestions bool
-	commandSelected bool
-	commandIndex    int
-	submitted       string
-	scrollDragging  bool
-	scrollGrab      int
-	toolWizard      *customtools.Wizard
-	customScreen    *customToolScreen
-	customSequence  uint64
-	customProjects  []string
-	githubCancel    context.CancelFunc
-	githubRepo      string
-	githubPages     githubPages
-	exporting       bool
-	contextPanel    contextPanel
-	contextFeed     contextFeed
-	radar           radarState
-	capsuleBusy     bool
-	capsulePending  *app.CapsuleRequest
+	ctx              context.Context
+	runtime          Runtime
+	toolManager      ToolManager
+	settings         Settings
+	approval         *Approval
+	worker           sync.WaitGroup
+	cancelTurn       context.CancelFunc
+	pausedTurn       *agent.PausedTurn
+	pending          *approvalPrompt
+	startupErr       error
+	history          []llm.Message
+	entries          []entry
+	input            []rune
+	cursor, turns    int
+	width, height    int
+	activity         string
+	conversation     viewport
+	browsing         bool
+	hideSuggestions  bool
+	commandSelected  bool
+	commandIndex     int
+	submitted        string
+	shownToolResults int
+	scrollDragging   bool
+	scrollGrab       int
+	toolWizard       *customtools.Wizard
+	customScreen     *customToolScreen
+	customSequence   uint64
+	customProjects   []string
+	githubCancel     context.CancelFunc
+	githubRepo       string
+	githubPages      githubPages
+	exporting        bool
+	contextPanel     contextPanel
+	contextFeed      contextFeed
+	radar            radarState
+	capsuleBusy      bool
+	capsulePending   *app.CapsuleRequest
 }
 
 func newModel(ctx context.Context, runtime Runtime, settings Settings, approval *Approval, startupErr error) *model {
@@ -166,7 +176,10 @@ func Run(ctx context.Context, in io.Reader, out io.Writer, runtime Runtime, sett
 	if errors.Is(err, tea.ErrProgramKilled) && interrupted {
 		return nil
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("run TUI terminal: %w", err)
+	}
+	return nil
 }
 
 func (m *model) waitEvent() tea.Cmd {
@@ -214,6 +227,10 @@ func cleanText(value string) string {
 }
 
 func (m *model) start(message string) {
+	if m.pausedTurn != nil {
+		m.add("Task paused", "Use /retry to continue from the tool results or /abandon to start a new task.")
+		return
+	}
 	if m.radar.shareNext && m.radar.cancel != nil {
 		m.add("Radar", "Wait for the current Radar operation before sending a prompt with pins.")
 		return
@@ -226,9 +243,16 @@ func (m *model) start(message string) {
 	m.submitted = string(m.input)
 	m.input, m.cursor = nil, 0
 	m.add("You", message)
-	ctx, cancel := context.WithCancel(m.ctx)
-	m.cancelTurn, m.activity = cancel, "Waiting for model"
+	m.shownToolResults = 0
 	history := m.history
+	m.runTurn(func(ctx context.Context) (llm.Response, []llm.Message, error) {
+		return m.continueWithRadar(ctx, history, message, share)
+	})
+}
+
+func (m *model) runTurn(run func(context.Context) (llm.Response, []llm.Message, error)) {
+	ctx, cancel := context.WithCancel(m.ctx)
+	m.cancelTurn, m.activity = cancel, "Waiting for provider"
 	m.worker.Go(func() {
 		defer cancel()
 		ctx := contextusage.WithObserver(ctx, m.contextFeed.record)
@@ -238,12 +262,50 @@ func (m *model) start(message string) {
 			case <-ctx.Done():
 			}
 		})
-		response, turn, err := m.continueWithRadar(ctx, history, message, share)
+		ctx = agent.WithToolResultObserver(ctx, func(result llm.Message) {
+			select {
+			case m.approval.events <- toolResultReceived(result):
+			case <-m.ctx.Done():
+			}
+		})
+		ctx = llm.WithRetryObserver(ctx, func(notice llm.RetryNotice) {
+			select {
+			case m.approval.events <- providerRetry(notice):
+			case <-ctx.Done():
+			}
+		})
+		response, turn, err := run(ctx)
 		select {
 		case m.approval.events <- turnDone{response, turn, err}:
 		case <-m.ctx.Done():
 		}
 	})
+}
+
+func (m *model) retryTurn() {
+	if m.cancelTurn != nil || m.githubCancel != nil {
+		m.add("Task", "Wait for the current operation to finish.")
+		return
+	}
+	paused := m.pausedTurn
+	runtime, ok := m.runtime.(resumableRuntime)
+	if !ok || paused == nil {
+		m.add("Task", "There is no paused task to retry.")
+		return
+	}
+	if !paused.CanResume() {
+		m.add("Task paused", "The turn budget is exhausted. Use /abandon to start a new task.")
+		return
+	}
+	if remaining := time.Until(paused.RetryAt()); remaining > 0 {
+		m.add("Provider rate limited", fmt.Sprintf("Wait %s before using /retry.", remaining.Round(time.Second)))
+		return
+	}
+	m.pausedTurn = nil
+	m.runTurn(func(ctx context.Context) (llm.Response, []llm.Message, error) {
+		return runtime.Resume(ctx, paused)
+	})
+	m.activity = "Continuing agent task"
 }
 
 func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
@@ -326,11 +388,35 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 		m.activity = "Tool requested: " + cleanText(string(event))
 		m.add("Tool", m.activity)
 		return m, m.waitEvent()
+	case toolResultReceived:
+		m.shownToolResults++
+		m.activity = "Continuing agent task"
+		m.addToolResult(llm.Message(event))
+		return m, m.waitEvent()
+	case providerRetry:
+		m.activity = "Waiting before retry"
+		m.add("Provider rate limited", fmt.Sprintf("Retrying in %s. Ctrl+C cancels the wait.", event.Delay.Round(time.Millisecond)))
+		return m, m.waitEvent()
 	case turnDone:
 		m.cancelTurn, m.pending, m.activity = nil, nil, ""
 		m.radar.sharing = false
 		if event.err != nil {
-			if len(m.input) == 0 {
+			var paused *agent.PausedTurn
+			if _, ok := m.runtime.(resumableRuntime); ok && errors.As(event.err, &paused) {
+				m.pausedTurn, m.activity, m.submitted = paused, "Task paused", ""
+				detail := event.err.Error() + "\nCompleted tool results are retained."
+				switch {
+				case !paused.CanResume():
+					detail += " The turn budget is exhausted. Use /abandon to start a new task."
+				case time.Now().Before(paused.RetryAt()):
+					detail += fmt.Sprintf(" Wait %s, then use /retry.", time.Until(paused.RetryAt()).Round(time.Second))
+				default:
+					detail += " Use /retry to continue or /abandon to start a new task."
+				}
+				m.add("Task paused", detail)
+				return m, m.waitEvent()
+			}
+			if len(m.input) == 0 && m.shownToolResults == 0 {
 				m.input = []rune(m.submitted)
 				m.cursor = len(m.input)
 			}
@@ -340,15 +426,16 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 			m.turns++
 			for _, message := range event.turn {
 				if message.Role == llm.RoleTool {
-					if strings.HasPrefix(message.Content, "Tool error: ") {
-						m.add("Tool error", message.ToolName+": "+strings.TrimPrefix(message.Content, "Tool error: "))
-					} else {
-						m.add("Tool result", message.ToolName+": "+message.Content)
+					if m.shownToolResults > 0 {
+						m.shownToolResults--
+						continue
 					}
+					m.addToolResult(message)
 				}
 			}
 			m.add("Boba", event.response.Message.Content)
 		}
+		m.shownToolResults = 0
 		m.submitted = ""
 		return m, m.waitEvent()
 	case toolManagementDone:
@@ -359,6 +446,49 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func (m *model) addToolResult(message llm.Message) {
+	if text, ok := strings.CutPrefix(message.Content, "Tool error: "); ok {
+		m.add("Tool error", message.ToolName+": "+text)
+		return
+	}
+	label, body := "Tool result", message.ToolName+": "+message.Content
+	switch message.ToolName {
+	case "write_file", "edit_file", "create_directory", "run_tests", "run_build", "run_command":
+		var result struct {
+			Status, Path, Message, Stdout, Stderr string
+			ExitCode                              *int `json:"exit_code"`
+		}
+		if json.Unmarshal([]byte(message.Content), &result) == nil && result.Status != "" {
+			if result.Status != "ok" && result.Status != "passed" {
+				label = "Tool error"
+			}
+			body = message.ToolName + " · " + result.Status
+			if result.Path != "" {
+				body += " · " + result.Path
+			}
+			if result.ExitCode != nil {
+				body += fmt.Sprintf(" · exit %d", *result.ExitCode)
+			}
+			if result.Message != "" {
+				body += "\n" + result.Message
+			}
+			for _, output := range []struct{ label, text string }{{"stdout", result.Stdout}, {"stderr", result.Stderr}} {
+				if output.text != "" {
+					body += "\n" + output.label + "\n" + toolPreview(output.text, 800)
+				}
+			}
+		}
+	}
+	m.add(label, toolPreview(body, 2400))
+}
+
+func toolPreview(text string, limit int) string {
+	if runes := []rune(text); len(runes) > limit {
+		return string(runes[:limit]) + "\n… [display shortened]"
+	}
+	return text
 }
 
 func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
@@ -412,7 +542,11 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			}
 			prompt.reply <- decision
 			m.pending = nil
-			m.activity = "Waiting for tool result"
+			if decision == permissions.Approved {
+				m.activity = "Running " + cleanText(prompt.request.Tool)
+			} else {
+				m.activity = "Approval rejected"
+			}
 		}
 		return nil
 	}
@@ -676,10 +810,22 @@ func (m *model) slash(command string) tea.Cmd {
 		m.add("Workspace", available(m.settings.Workspace))
 	case "/export":
 		m.exportConversation()
+	case "/retry":
+		m.retryTurn()
+	case "/abandon":
+		if m.cancelTurn != nil {
+			m.add("Task", "Cancel or finish the active turn first.")
+		} else if m.pausedTurn != nil {
+			m.pausedTurn, m.activity, m.shownToolResults = nil, "", 0
+			m.add("Task", "Paused turn abandoned. Completed tool effects remain.")
+		} else {
+			m.add("Task", "There is no paused task to abandon.")
+		}
 	case "/clear":
 		if m.cancelTurn != nil {
 			m.add("Warning", "Cancel or finish the active turn before clearing.")
 		} else {
+			m.pausedTurn, m.activity, m.shownToolResults = nil, "", 0
 			m.history, m.entries, m.turns = nil, nil, 0
 			m.radar.shareNext = false
 			m.contextPanel = contextPanel{}

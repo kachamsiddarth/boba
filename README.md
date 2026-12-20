@@ -105,6 +105,13 @@ Both categories default to off. Roots must resolve to existing project
 directories below the filesystem or drive root. Git requires a Git executable
 on PATH and an ordinary trusted checkout at the workspace root.
 
+### Coding with Boba
+
+With filesystem tools enabled and explicit tool permissions, Boba can create
+and edit workspace files and run Go tests and builds through the existing CLI
+or TUI. Project commands and replacements ask for per-call approval. See
+[Enable the coding tools](docs/CODING_TOOLS.md) for configuration and limits.
+
 ### Session storage
 
 Named sessions use an embedded SQLite database. The default is
@@ -187,15 +194,28 @@ project directory in a fresh PowerShell terminal:
 .\dist\boba.exe run --help
 ```
 
-`boba run` reads only the current directory's optional `.env`. Process
+`boba run` and `boba tui` read the current directory's optional `.env`. Process
 variables take precedence even when set to an empty value. The last duplicate
 key in the file wins. Values are literal, with optional single or double
 quotes. Missing files are ignored, and malformed entries report line
 numbers without printing their contents. Help and version skip `.env`.
 See [local setup](boba-docs/SETUP.md) for the supported syntax.
 
-For an interactive conversation, run
-`boba --config configs/boba.example.yaml tui`. Press Enter to send a prompt
+Running `boba` with no arguments prints command help. From a PowerShell
+terminal, start the interactive interface with the `tui` subcommand.
+
+```powershell
+.\dist\boba.exe --config configs/boba.example.yaml tui
+```
+
+Replace the example path with your own YAML file as needed. Run the command
+directly in the terminal with input and output attached. If startup reports
+an environment or configuration error, check the current directory's
+`.env` and the selected YAML file. If the interface opens with a chat
+startup warning, check the `llm` section and the key named by
+`llm.api_key_env`.
+
+Press Enter to send a prompt
 and Shift+Enter to add a line. If your terminal cannot distinguish those
 keys, use Ctrl+J or Alt+Enter to add a line. Scroll with the mouse wheel,
 click or drag the scrollbar, or use Page Up and Page Down.
