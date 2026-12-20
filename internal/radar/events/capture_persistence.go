@@ -48,6 +48,7 @@ func (s *Store) saveFailedCapture(ctx context.Context, kind string, c *commandCa
 			missing = append(missing, out.Stream)
 		}
 	}
+	hasOutput := len(missing) == 0
 	for _, link := range []struct{ fingerprint, role string }{{start, "started"}, {finish, "failure"}} {
 		var eventID int64
 		err := s.db.QueryRowContext(write, "SELECT id FROM events WHERE repo=? AND fingerprint=?",
@@ -61,7 +62,14 @@ func (s *Store) saveFailedCapture(ctx context.Context, kind string, c *commandCa
 	}
 	if len(missing) != 0 {
 		c.options.warning("Radar saved Bug Capsule " + capsule.ID + " with partial evidence. Could not save " + strings.Join(missing, ", ") + ".")
-		return
+	} else {
+		c.options.warning("Radar saved Bug Capsule " + capsule.ID + ".")
 	}
-	c.options.warning("Radar saved Bug Capsule " + capsule.ID + ".")
+	if hasOutput {
+		correlate, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if _, err := s.CorrelateCapsule(correlate, capsule.ID); err != nil {
+			c.options.warning("Radar could not save Bug Capsule relationships.")
+		}
+	}
 }

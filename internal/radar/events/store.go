@@ -171,12 +171,18 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 		version = 2
-	case (version == 2 || version == 3) && id == 1112490565:
+	case (version == 2 || version == 3 || version == 4) && id == 1112490565:
 	default:
 		return ErrStore
 	}
 	if version == 2 {
 		if _, err := tx.ExecContext(ctx, capsuleSchema); err != nil {
+			return err
+		}
+		version = 3
+	}
+	if version == 3 {
+		if _, err := tx.ExecContext(ctx, capsuleRelationshipSchema); err != nil {
 			return err
 		}
 	}

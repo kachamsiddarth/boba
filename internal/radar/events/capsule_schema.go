@@ -50,3 +50,23 @@ CREATE TABLE capsule_history (
 CREATE INDEX capsule_history_page ON capsule_history(capsule_id,id DESC);
 PRAGMA user_version=3;
 `
+
+const capsuleRelationshipSchema = `
+CREATE UNIQUE INDEX capsule_origin_pair ON capsules(repo,id,origin_operation);
+CREATE TABLE capsule_relationships (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ repo TEXT NOT NULL, left_capsule TEXT NOT NULL, right_capsule TEXT NOT NULL,
+ left_operation TEXT NOT NULL, right_operation TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('recurrence','related')),
+ reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 512),
+ evidence TEXT NOT NULL CHECK(length(CAST(evidence AS BLOB))<=4096), created_at INTEGER NOT NULL,
+ CHECK(left_capsule<right_capsule),
+ UNIQUE(repo,left_capsule,right_capsule),
+ FOREIGN KEY(repo,left_capsule,left_operation) REFERENCES capsules(repo,id,origin_operation) ON DELETE CASCADE,
+ FOREIGN KEY(repo,right_capsule,right_operation) REFERENCES capsules(repo,id,origin_operation) ON DELETE CASCADE,
+ FOREIGN KEY(left_capsule,left_operation) REFERENCES capsule_executions(capsule_id,operation) ON DELETE CASCADE,
+ FOREIGN KEY(right_capsule,right_operation) REFERENCES capsule_executions(capsule_id,operation) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX capsule_relationship_repo ON capsule_relationships(repo,id DESC);
+PRAGMA user_version=4;
+`

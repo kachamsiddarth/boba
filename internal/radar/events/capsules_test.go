@@ -98,7 +98,7 @@ func TestCapsuleMigrationsPreserveRadarData(t *testing.T) {
 				}
 			}
 			var schemaVersion, foreignKeys int
-			if err := s.db.QueryRow("PRAGMA user_version").Scan(&schemaVersion); err != nil || schemaVersion != 3 {
+			if err := s.db.QueryRow("PRAGMA user_version").Scan(&schemaVersion); err != nil || schemaVersion != 4 {
 				t.Fatalf("schema = %d: %v", schemaVersion, err)
 			}
 			if err := s.db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil || foreignKeys != 1 {
