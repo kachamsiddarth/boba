@@ -188,6 +188,7 @@ func commitCapsuleWrite(ctx context.Context, tx *sql.Tx) error {
  UNION ALL SELECT coalesce(sum(128+length(content)+length(CAST(capsule_id||operation||stream||metadata AS BLOB))),0) FROM capsule_output
  UNION ALL SELECT coalesce(sum(128+length(CAST(capsule_id||fingerprint||role AS BLOB))),0) FROM capsule_event_links
  UNION ALL SELECT coalesce(sum(128+length(CAST(capsule_id||coalesce(previous_status,'')||coalesce(new_status,'')||action||origin||note||coalesce(operation,'')||evidence AS BLOB))),0) FROM capsule_history
+ UNION ALL SELECT coalesce(sum(128+length(CAST(repo||left_capsule||right_capsule||left_operation||right_operation||kind||reason||evidence AS BLOB))),0) FROM capsule_relationships
  )`).Scan(&bytes)
 	if err != nil {
 		return ErrStore

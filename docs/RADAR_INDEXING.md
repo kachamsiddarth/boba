@@ -353,6 +353,38 @@ The candidate records which available revision, branch, dirty state, and
 toolchain details changed. It stores the passing execution and its history
 entry together without saving successful output or changing capsule status.
 
+### Failure relationships
+
+After saving a failed execution and both output streams, Radar compares its
+capsule with up to 64 of the most recent other capsules in the same checkout.
+Both executions must use the same Go executable path, repository-relative
+working directory, and positive exit code. Radar records two relationship types.
+
+- **Recurrence** requires the same runner kind and exact ordered arguments,
+  including build flags and output paths, and the same nonempty set of
+  specific diagnostics.
+- **Related** can connect a Go test and a Go build when each reports exactly
+  one matching compiler diagnostic. Its package, source path, line, column,
+  and diagnostic text must all agree.
+
+Radar derives versioned fingerprints from recognized compiler diagnostics and
+Go test assertions with an identifiable package, failed test name, source
+location, and a specific expected-versus-actual message. It removes terminal
+formatting and ignores Go's elapsed times and unrelated log lines. Relative
+path separator differences are normalized. Diagnostics with redacted fragments,
+recognized volatile paths or timestamps, or unclear attribution are skipped
+as evidence. Missing or truncated streams, generic failure messages, and
+ambiguous diagnostics cannot establish a relationship. These rules can miss
+failures that move source lines or use unsupported output formats.
+
+Relationships retain the capsule and execution IDs, reason, diagnostic
+fingerprints, and matching, different, or unknown properties. They indicate
+similarity without establishing a shared root cause. The local Go store can
+rerun the bounded comparison with `CorrelateCapsule` and read repository-scoped
+pages with `CapsuleRelationships`. Each pair is stored once, even when checked
+from both directions. A comparison failure leaves the capsules and command
+results intact. Radar does not automatically backfill older capsules.
+
 ### Storage, process control, and findings
 
 The event database lives under your user configuration directory. On Windows
@@ -376,6 +408,10 @@ stdout and stderr excerpts, Radar event links, and lifecycle history. Stop
 a running pre-v3 monitor with its current executable before upgrading.
 The migration preserves existing Radar records. Event retention clears the
 linked event ID while keeping the fingerprint and capsule evidence.
+Schema v4 adds the capsule relationship table and foreign keys to both
+original executions. The migration preserves existing capsules, evidence,
+and history. Stop any pre-v4 monitor with its current executable before
+upgrading the database.
 Capsule storage caps each output stream at 32 KiB and the combined capsule
 payload and row allowance at 8 MiB. The existing SQLite page limit also
 applies. Dedicated capsule commands are not available in this release.
