@@ -35,7 +35,8 @@ const radarHelp = "/radar status · /radar repos · /radar register <repository-
 	"/radar share   Share pins with the model on the next chat turn\n" +
 	"/radar events [repository-id|all] [before-id] · /radar findings [state] [after-id]\n" +
 	"/radar finding <id> · /radar resolve <id> · /radar dismiss-finding <id>\n" +
-	"/radar monitor <repos|start|stop|status|health|pause|resume|git-on|git-off|execution-on|execution-off>"
+	"/radar monitor <repos|start|stop|status|health|pause|resume|git-on|git-off|execution-on|execution-off>\n" +
+	capsuleHelp
 
 type radarState struct {
 	service              Radar
@@ -72,6 +73,8 @@ func (m *model) runRadar(command string) tea.Cmd {
 		action = strings.ToLower(args[0])
 	}
 	switch action {
+	case "capsules", "capsule":
+		return m.runCapsule(args)
 	case "events", "findings", "finding", "resolve", "dismiss-finding", "monitor":
 		if action == "monitor" {
 			args = args[1:]

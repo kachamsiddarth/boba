@@ -83,6 +83,11 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 				settings.ContextWindowTokens = cfg.LLM.ContextWindowTokens
 				settings.ExportProviderCredential = getenv(cfg.LLM.APIKeyEnv)
 			}
+			providerEnv := ""
+			if cfg.LLM != nil {
+				providerEnv = cfg.LLM.APIKeyEnv
+			}
+			settings.Capsules = app.NewCapsuleService(providerEnv, settings.ExportProviderCredential).Execute
 			if cfg.Context != nil {
 				settings.ContextBudget = cfg.Context.TokenBudget
 				settings.ContextReserve = cfg.Context.ResponseTokenReserve

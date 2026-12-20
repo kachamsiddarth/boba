@@ -42,6 +42,7 @@ type CapsuleExecution struct {
 	Commit, Branch        string
 	DirtyState            CapsuleDirtyState
 	Provenance            json.RawMessage
+	RecoveryCandidate     bool
 }
 
 type CapsuleOutput struct {
@@ -179,14 +180,17 @@ func (s *Store) finishCapsuleWrite(ctx context.Context, tx *sql.Tx, id string) e
 	return commitCapsuleWrite(ctx, tx)
 }
 
+const capsuleExecutionSelect = `SELECT e.id,e.operation,c.repo,e.executable,e.arguments,e.directory,e.started_at,e.finished_at,
+ e.outcome,e.exit_code,e.commit_sha,e.branch,e.dirty_state,e.provenance,
+ EXISTS(SELECT 1 FROM capsule_history h WHERE h.capsule_id=e.capsule_id AND h.operation=e.operation AND h.action='recovery_candidate')
+ FROM capsule_executions e JOIN capsules c ON c.id=e.capsule_id`
+
 // CapsuleExecutions pages through linked executions without loading output.
 func (s *Store) CapsuleExecutions(ctx context.Context, id string, before int64, limit int) ([]CapsuleExecution, error) {
 	if !validCapsuleToken(id) || before < 0 || !validCapsuleLimit(limit) {
 		return nil, ErrInvalidCapsule
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT e.id,e.operation,c.repo,e.executable,e.arguments,e.directory,e.started_at,e.finished_at,
- e.outcome,e.exit_code,e.commit_sha,e.branch,e.dirty_state,e.provenance
- FROM capsule_executions e JOIN capsules c ON c.id=e.capsule_id
+	rows, err := s.db.QueryContext(ctx, capsuleExecutionSelect+`
  WHERE e.capsule_id=? AND (?=0 OR e.id<?) ORDER BY e.id DESC LIMIT ?`, id, before, before, limit)
 	if err != nil {
 		return nil, ErrStore
@@ -194,21 +198,9 @@ func (s *Store) CapsuleExecutions(ctx context.Context, id string, before int64, 
 	defer rows.Close()
 	result := make([]CapsuleExecution, 0)
 	for rows.Next() {
-		var e CapsuleExecution
-		var arguments, provenance []byte
-		var started, finished int64
-		var exit sql.NullInt64
-		if rows.Scan(&e.ID, &e.OperationID, &e.RepositoryID, &e.Executable, &arguments, &e.WorkingDirectory,
-			&started, &finished, &e.Outcome, &exit, &e.Commit, &e.Branch, &e.DirtyState, &provenance) != nil ||
-			len(arguments) > maxCapsuleEvidenceJSON || len(provenance) > maxCapsuleEvidenceJSON ||
-			json.Unmarshal(arguments, &e.Arguments) != nil {
-			return nil, ErrStore
-		}
-		e.Provenance = provenance
-		e.StartedAt, e.FinishedAt = capsuleTime(started), capsuleTime(finished)
-		if exit.Valid {
-			code := int(exit.Int64)
-			e.ExitCode = &code
+		e, err := scanCapsuleExecution(rows)
+		if err != nil {
+			return nil, err
 		}
 		result = append(result, e)
 	}
@@ -216,6 +208,37 @@ func (s *Store) CapsuleExecutions(ctx context.Context, id string, before int64, 
 		return nil, ErrStore
 	}
 	return result, nil
+}
+
+func (s *Store) OriginalCapsuleExecution(ctx context.Context, id string) (CapsuleExecution, error) {
+	if !validCapsuleToken(id) {
+		return CapsuleExecution{}, ErrInvalidCapsule
+	}
+	return scanCapsuleExecution(s.db.QueryRowContext(ctx, capsuleExecutionSelect+
+		" WHERE c.id=? AND e.operation=c.origin_operation", id))
+}
+
+func scanCapsuleExecution(row capsuleRow) (CapsuleExecution, error) {
+	var e CapsuleExecution
+	var arguments, provenance []byte
+	var started, finished int64
+	var exit sql.NullInt64
+	err := row.Scan(&e.ID, &e.OperationID, &e.RepositoryID, &e.Executable, &arguments, &e.WorkingDirectory,
+		&started, &finished, &e.Outcome, &exit, &e.Commit, &e.Branch, &e.DirtyState, &provenance, &e.RecoveryCandidate)
+	if errors.Is(err, sql.ErrNoRows) {
+		return e, ErrCapsuleNotFound
+	}
+	if err != nil || len(arguments) > maxCapsuleEvidenceJSON || len(provenance) > maxCapsuleEvidenceJSON ||
+		json.Unmarshal(arguments, &e.Arguments) != nil {
+		return e, ErrStore
+	}
+	e.Provenance = provenance
+	e.StartedAt, e.FinishedAt = capsuleTime(started), capsuleTime(finished)
+	if exit.Valid {
+		code := int(exit.Int64)
+		e.ExitCode = &code
+	}
+	return e, nil
 }
 
 func validCapsuleStream(stream string) bool { return stream == "stdout" || stream == "stderr" }

@@ -33,6 +33,33 @@ func legacyCapsuleTestStore(t *testing.T, version int) *Store {
 	return &Store{db: db, path: path, now: time.Now}
 }
 
+func TestCapsuleTransitionRollsBackWhenHistoryInsertFails(t *testing.T) {
+	s := testStore(t)
+	c := createTestCapsule(t, s, digest("lifecycle fixture"), "failure")
+	ctx := t.Context()
+	current, revision, err := s.CapsuleLifecycleState(ctx, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`CREATE TRIGGER reject_lifecycle BEFORE INSERT ON capsule_history
+ WHEN NEW.action='resolve' BEGIN SELECT RAISE(ABORT, 'history unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	err = s.TransitionCapsule(ctx, c.ID, CapsuleHistoryEntry{PreviousStatus: current, NewStatus: CapsuleResolved,
+		Action: "resolve", Origin: "user", Note: "resolution note"}, revision)
+	if !errors.Is(err, ErrStore) {
+		t.Fatalf("expected history write failure, got %v", err)
+	}
+	actual, err := s.Capsule(ctx, c.ID)
+	if err != nil || actual != c {
+		t.Fatalf("partially committed capsule: %+v, %v", actual, err)
+	}
+	history, err := s.CapsuleTimeline(ctx, c.ID, 0, 10)
+	if err != nil || len(history) != 1 || history[0].Action != "created" {
+		t.Fatalf("partially committed history: %+v, %v", history, err)
+	}
+}
+
 func capsuleTestExecution(repo, operation string) CapsuleExecution {
 	start := time.Date(2026, 10, 16, 12, 0, 0, 12000000, time.UTC)
 	exit := 1
