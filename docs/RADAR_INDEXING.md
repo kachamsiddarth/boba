@@ -326,8 +326,23 @@ trusted checkouts. Go and the needed dependencies must already be available
 locally. Boba does not observe other terminal commands, editor keystrokes,
 or test runs performed outside Boba. The collector saves a fixed command
 label, exit status, duration, outcome summary, and Git identity when it can
-verify it. Raw output stays on the command's existing output stream and is
-never added to the event database.
+verify it. With Radar execution collection enabled, a supported Go test or
+SDK build that exits with a positive code also creates one local Bug Capsule.
+Its execution uses the same operation ID as the Radar start and failure
+events. Passing, canceled, timed-out, and failed-to-launch commands do not
+produce capsules.
+
+The command still writes its original output to the existing destination.
+The capsule stores separate, bounded, redacted stdout and stderr excerpts.
+Capture preserves ordering within each stream. The relative ordering between
+streams and child terminal detection can differ when capture is enabled.
+Arguments and Git provenance are screened before storage. Boba collects no
+environment snapshot. Redaction covers known credentials and common secret
+formats, so use trusted projects and avoid printing secrets in test or build
+output.
+Git provenance may be partial or unknown when inspection is unavailable or
+the repository changes during execution. Persistence problems are reported
+separately from the original command result, including partially saved evidence.
 
 ### Storage, process control, and findings
 
@@ -354,7 +369,7 @@ The migration preserves existing Radar records. Event retention clears the
 linked event ID while keeping the fingerprint and capsule evidence.
 Capsule storage caps each output stream at 32 KiB and the combined capsule
 payload and row allowance at 8 MiB. The existing SQLite page limit also
-applies. This storage release has no capsule capture or user commands.
+applies. Dedicated capsule commands are not available in this release.
 Event rows carry an ID, repository, kind, observation time, source, branch,
 commit, bounded metadata and a unique fingerprint. Repository, event kind,
 timestamp, and commit have indexes. Snapshot changes and their events commit

@@ -9,46 +9,33 @@ import (
 	"boba/internal/radar/events"
 )
 
-func recordRadarBuild(ctx context.Context, cfg config.Radar, action string, args []string, out io.Writer, run func() error) error {
+func recordRadarBuild(ctx context.Context, cfg config.Radar, capture events.CaptureOptions, action string, args []string, out io.Writer, run func(context.Context) error) error {
 	if !cfg.EventsEnabled || action != "build" || len(args) != 1 {
-		return run()
+		return run(ctx)
 	}
 	repo, ok := events.MatchRepository(cfg, args[0])
 	if !ok {
-		return run()
+		return run(ctx)
 	}
 	path, err := events.DefaultPath()
 	if err != nil {
 		fmt.Fprintln(out, "Radar could not record this build.")
-		return run()
+		return run(ctx)
 	}
 	store, err := events.Open(ctx, path)
 	if err != nil {
 		fmt.Fprintln(out, "Radar could not record this build.")
-		return run()
+		return run(ctx)
 	}
 	defer store.Close()
 	on, err := store.ExecutionEnabled(ctx, cfg.ExecutionCollector)
 	if err != nil {
 		fmt.Fprintln(out, "Radar could not record this build.")
-		return run()
+		return run(ctx)
 	}
 	if !on {
-		return run()
+		return run(ctx)
 	}
-	var ran bool
-	var buildErr error
-	err = store.RecordExecution(ctx, repo, "BUILD", "boba tools build", func() error {
-		ran = true
-		buildErr = run()
-		return buildErr
-	})
-	if !ran {
-		fmt.Fprintln(out, "Radar could not record this build.")
-		return run()
-	}
-	if err != nil && buildErr == nil {
-		fmt.Fprintln(out, "Radar could not record the build outcome.")
-	}
-	return buildErr
+	capture.Warn = func(message string) { fmt.Fprintln(out, message) }
+	return store.RecordCapturedExecution(ctx, repo, "BUILD", "boba tools build", capture, run)
 }
