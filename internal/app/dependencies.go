@@ -25,6 +25,7 @@ import (
 	"boba/internal/tools/calculator"
 	"boba/internal/tools/filesystem"
 	gittools "boba/internal/tools/git"
+	"boba/internal/tools/projectexec"
 	"boba/internal/workspace"
 )
 
@@ -36,6 +37,7 @@ type Application struct {
 	workspace         config.Workspace
 	root              *workspace.Root
 	policy            permissions.PolicyEngine
+	codingEnabled     bool
 	selector          agent.ContextSelector
 	githubConfig      config.GitHub
 	githubDevice      *github.DeviceProfiles
@@ -130,7 +132,8 @@ func New(cfg config.Config, logOutput io.Writer, options ...Option) (*Applicatio
 	if cfg.Permissions == nil {
 		effectivePolicy = customApprovalPolicy{policy}
 	}
-	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: effectivePolicy, selector: selector, githubConfig: cfg.Integrations.GitHub, customStore: store, radarEvents: cfg.Radar}
+	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: codingApprovalPolicy{effectivePolicy}, selector: selector, githubConfig: cfg.Integrations.GitHub, customStore: store, radarEvents: cfg.Radar}
+	a.codingEnabled = cfg.Workspace.Filesystem.Enabled && codingToolsEnabled(rules)
 	if cfg.LLM != nil {
 		a.radarCapture.ProviderKeyEnv = cfg.LLM.APIKeyEnv
 	}
@@ -164,20 +167,24 @@ func (a *Application) BuildRunService(cfg *config.LLM, getenv func(string) strin
 		return nil, fmt.Errorf("invalid llm.timeout")
 	}
 	provider, err := openai_compatible.NewClient(openai_compatible.Config{
-		BaseURL: cfg.BaseURL, Model: cfg.Model, APIKey: apiKey, Timeout: timeout,
+		BaseURL: cfg.BaseURL, Model: cfg.Model, APIKey: apiKey, Timeout: timeout, Logger: a.logger,
 	}, httpClient)
 	if err != nil {
 		return nil, err
 	}
-	service, err := a.newWorkspaceRunService(provider, cfg.Model, approval)
+	service, err := a.newWorkspaceRunService(provider, cfg.Model, approval, apiKey)
 	if err == nil && a.radarEvents.EventsEnabled {
 		service.radarCapture.ProviderKey = apiKey
 	}
 	return service, err
 }
 
-func (a *Application) newWorkspaceRunService(provider llm.Provider, model string, approval permissions.ApprovalHandler) (*RunService, error) {
-	registry, err := a.builtinRegistry()
+func (a *Application) newWorkspaceRunService(provider llm.Provider, model string, approval permissions.ApprovalHandler, providerKey ...string) (*RunService, error) {
+	key := ""
+	if len(providerKey) != 0 {
+		key = providerKey[0]
+	}
+	registry, err := a.builtinRegistry(key)
 	if err != nil {
 		return nil, err
 	}
@@ -190,9 +197,14 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 		_ = manager.Close()
 		return nil, err
 	}
+	options := []agent.Option{agent.WithContextSelector(a.selector)}
+	if a.codingEnabled {
+		options = append(options, agent.WithProviderRequestLimit(agent.MaxCodingProviderRequests),
+			agent.WithSystemInstruction(codingInstructions))
+	}
 	service, err := newRunService(provider, model, a.logger, registry, tools.Authorization{
 		Policy: a.policy, Approval: approval, Preview: a.previewForRegistry(registry),
-	}, agent.WithContextSelector(a.selector))
+	}, options...)
 	if err != nil {
 		_ = custom.Close()
 		if closeErr := manager.Close(); closeErr != nil {
@@ -210,11 +222,14 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 	return service, nil
 }
 
-func (a *Application) builtinRegistry() (*tools.Registry, error) {
+func (a *Application) builtinRegistry(providerKey string) (*tools.Registry, error) {
 	registry := tools.NewRegistry()
 	builtins := []tools.Tool{calculator.Tool{}}
 	if a.workspace.Filesystem.Enabled {
 		builtins = append(builtins, filesystem.NewTools(a.root)...)
+		builtins = append(builtins, filesystem.NewWriteTools(a.root)...)
+		display := events.NewCapsuleDisplay(a.radarCapture.ProviderKeyEnv, providerKey)
+		builtins = append(builtins, projectexec.NewTools(a.root, display.Text, a.recordAgentGo(providerKey))...)
 	}
 	if a.workspace.Git.Enabled {
 		queries, err := gittools.NewTools(a.root)
@@ -233,7 +248,7 @@ func (a *Application) builtinRegistry() (*tools.Registry, error) {
 
 // ManageTools provides the same management operations to CLI and TUI.
 func (a *Application) ManageTools(ctx context.Context, action string, args []string, out io.Writer, prompt func(string) (string, error)) error {
-	registry, err := a.builtinRegistry()
+	registry, err := a.builtinRegistry("")
 	if err != nil {
 		return err
 	}

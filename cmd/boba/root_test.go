@@ -61,6 +61,32 @@ func TestHelpSkipsConfiguration(t *testing.T) {
 	}
 }
 
+func TestRootAndTUIExplainInteractiveLaunch(t *testing.T) {
+	var help bytes.Buffer
+	root := newRootCommand(&help, &help, nil)
+	root.SetArgs([]string{})
+	if err := root.ExecuteContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(help.String(), "Usage:") ||
+		!strings.Contains(help.String(), "Open the interactive terminal with boba tui.") {
+		t.Fatalf("bare command omitted the launch guidance: %s", &help)
+	}
+
+	var output bytes.Buffer
+	command := newRootCommand(&output, &output, func(string) (string, bool) {
+		t.Fatal("redirected TUI launch read the environment")
+		return "", false
+	})
+	command.SetIn(strings.NewReader(""))
+	command.SetArgs([]string{"--config", "missing.yaml", "tui"})
+	err := command.ExecuteContext(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "TUI terminal setup") ||
+		!strings.Contains(err.Error(), "without piping or redirecting") {
+		t.Fatalf("redirected launch did not explain the terminal requirement: %v", err)
+	}
+}
+
 func TestLogLevelFlagOverridesEnvironment(t *testing.T) {
 	var out, stderr bytes.Buffer
 	cmd := newRootCommand(&out, &stderr, func(name string) (string, bool) {

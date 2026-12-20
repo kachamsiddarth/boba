@@ -95,6 +95,7 @@ func TestGroqGPTOSSToolOptions(t *testing.T) {
 		serial          bool
 	}{
 		{"https://api.groq.com/openai/v1", "openai/gpt-oss-120b", true},
+		{"https://api.groq.com/openai/v1", "openai/gpt-oss-20b", true},
 		{"https://api.groq.com/openai/v1", "another-model", false},
 		{"https://other.example/v1", "openai/gpt-oss-120b", false},
 	} {
@@ -104,10 +105,13 @@ func TestGroqGPTOSSToolOptions(t *testing.T) {
 				t.Fatal(err)
 			}
 			if wire.ToolChoice != "auto" || (wire.ParallelToolCalls != nil) != test.serial ||
-				wire.ParallelToolCalls != nil && *wire.ParallelToolCalls {
+				wire.ParallelToolCalls != nil && *wire.ParallelToolCalls ||
+				(wire.IncludeReasoning != nil) != test.serial ||
+				wire.IncludeReasoning != nil && *wire.IncludeReasoning {
 				t.Fatalf("unexpected tool options for %+v: %+v", test, wire)
 			}
-			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(successJSON))}, nil
+			const response = `{"choices":[{"message":{"role":"assistant","content":null,"reasoning":"unconsumed","tool_calls":[{"id":"call_groq","type":"function","function":{"name":"fake","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response))}, nil
 		})})
 		if err != nil {
 			t.Fatal(err)
@@ -115,8 +119,10 @@ func TestGroqGPTOSSToolOptions(t *testing.T) {
 		req := testRequest()
 		req.Model = test.model
 		req.Tools = []llm.ToolDefinition{{Name: "fake", InputSchema: json.RawMessage(`{"type":"object"}`)}}
-		if _, err := client.Complete(t.Context(), req); err != nil {
-			t.Fatal(err)
+		reply, err := client.Complete(t.Context(), req)
+		if err != nil || reply.FinishReason != "tool_calls" || reply.Message.Content != "" ||
+			len(reply.Message.ToolCalls) != 1 || reply.Message.ToolCalls[0].ID != "call_groq" {
+			t.Fatalf("unexpected tool reply: %+v, %v", reply, err)
 		}
 	}
 }
@@ -125,6 +131,9 @@ func TestInconsistentToolFinishReason(t *testing.T) {
 	for _, test := range []struct{ reason, calls string }{
 		{"tool_calls", `[]`},
 		{"length", `[{"id":"call_1","type":"function","function":{"name":"fake","arguments":"{}"}}]`},
+		{"content_filter", `[{"id":"call_1","type":"function","function":{"name":"fake","arguments":"{}"}}]`},
+		{"function_call", `[]`},
+		{"unsupported", `[{"id":"call_1","type":"function","function":{"name":"fake","arguments":"{}"}}]`},
 	} {
 		client, err := NewClient(testConfig("https://example.invalid"), &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 			body := `{"choices":[{"message":{"role":"assistant","content":"partial","tool_calls":` + test.calls + `},"finish_reason":"` + test.reason + `"}]}`

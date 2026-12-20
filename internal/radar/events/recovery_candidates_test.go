@@ -170,6 +170,34 @@ func TestRecoveryCandidateKeepsBuildFlagsAndOutputPathInIdentity(t *testing.T) {
 	assertNoCandidate(t, s, c.ID)
 }
 
+func TestScopedRecoveryRequiresExactTestTarget(t *testing.T) {
+	s, _, failed, passed := recoveryFixture(t)
+	ctx := t.Context()
+	failed.OperationID = "scoped-failure"
+	failed.Arguments = []string{"test", "./pkg/..."}
+	failed.Provenance = []byte(`{"ExecutionProfile":"agent_go"}`)
+	c, err := s.CreateCapsule(ctx, "scoped failure", failed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	passed.Provenance = failed.Provenance
+	for _, target := range []string{"./...", "./pkg", "./other/...", "./pkg/../pkg/..."} {
+		passed.Arguments = []string{"test", target}
+		if err := s.recordRecoveryCandidate(ctx, "TEST", passed); err != nil {
+			t.Fatal(err)
+		}
+		assertNoCandidate(t, s, c.ID)
+	}
+	passed.Arguments = failed.Arguments
+	if err := s.recordRecoveryCandidate(ctx, "TEST", passed); err != nil {
+		t.Fatal(err)
+	}
+	executions, err := s.CapsuleExecutions(ctx, c.ID, 0, 10)
+	if err != nil || len(executions) != 2 || !executions[0].RecoveryCandidate {
+		t.Fatalf("exact scoped pass did not add recovery evidence: %+v, %v", executions, err)
+	}
+}
+
 func assertNoCandidate(t *testing.T, s *Store, id string) {
 	t.Helper()
 	executions, err := s.CapsuleExecutions(t.Context(), id, 0, 10)

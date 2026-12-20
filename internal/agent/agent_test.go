@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -157,7 +158,13 @@ func TestAgentStopsWithoutPartialBatchExecution(t *testing.T) {
 				if !ok || time.Until(deadline) > RunTimeout {
 					t.Fatal("run deadline missing")
 				}
-				return llm.Response{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: tt.ids}}, nil
+				calls := slices.Clone(tt.ids)
+				if p > 1 {
+					for i := range calls {
+						calls[i].ID = fmt.Sprintf("%d-%s", p, calls[i].ID)
+					}
+				}
+				return llm.Response{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: calls}}, nil
 			}), tools.NewRegistry(), executorFunc(func(context.Context, llm.ToolCall) (string, error) {
 				e++
 				switch tt.name {

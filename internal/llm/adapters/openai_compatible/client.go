@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -27,6 +28,7 @@ type Config struct {
 	Model   string
 	APIKey  string
 	Timeout time.Duration
+	Logger  *slog.Logger
 }
 
 type Client struct {
@@ -36,6 +38,7 @@ type Client struct {
 	timeout    time.Duration
 	httpClient *http.Client
 	groq       bool
+	logger     *slog.Logger
 }
 
 var _ llm.Provider = (*Client)(nil)
@@ -71,7 +74,7 @@ func NewClient(cfg Config, httpClient *http.Client) (*Client, error) {
 	}
 	groq := u.Scheme == "https" && strings.EqualFold(u.Hostname(), "api.groq.com") &&
 		(u.Port() == "" || u.Port() == "443")
-	return &Client{endpoint: endpoint, model: cfg.Model, apiKey: cfg.APIKey, timeout: cfg.Timeout, httpClient: &client, groq: groq}, nil
+	return &Client{endpoint: endpoint, model: cfg.Model, apiKey: cfg.APIKey, timeout: cfg.Timeout, httpClient: &client, groq: groq, logger: cfg.Logger}, nil
 }
 
 func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, error) {
@@ -104,8 +107,11 @@ func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, e
 		wire.ToolChoice = "auto"
 		// Groq's Chat API defaults to parallel calls, which these models do not support.
 		if c.groq && (model == "openai/gpt-oss-120b" || model == "openai/gpt-oss-20b") {
-			parallel := false
-			wire.ParallelToolCalls = &parallel
+			disabled := false
+			wire.ParallelToolCalls = &disabled
+			// GPT-OSS uses include_reasoning rather than reasoning_format.
+			// Boba only consumes the assistant answer and tool calls.
+			wire.IncludeReasoning = &disabled
 		}
 	}
 	body, err := json.Marshal(wire)
@@ -124,7 +130,9 @@ func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, e
 		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 		resp, err = c.httpClient.Do(httpReq)
 		if err != nil {
-			return llm.Response{}, transportError(err)
+			providerErr := transportError(err)
+			c.logFailure(ctx, req.Tools, nil, providerErr, failureTrace{stage: "transport"})
+			return llm.Response{}, providerErr
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			break
@@ -135,12 +143,22 @@ func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, e
 			errorBody = nil
 		}
 		delay, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		providerErr := c.statusError(resp.StatusCode, errorBody, resp.Header, delay)
+		details, malformed := providerErrorDetails(errorBody)
+		providerErr := c.statusError(resp.StatusCode, details, resp.Header, delay)
+		trace := errorTrace(details, malformed || readErr != nil)
+		trace.body = errorBody
+		c.logFailure(ctx, req.Tools, resp, providerErr, trace)
 		if resp.StatusCode != http.StatusTooManyRequests || providerErr.RateLimitScope.QuotaExhausted() ||
-			attempt >= maxRateLimitRetries || !ok || delay > maxAutomaticRetryAfter || requestCtx.Err() != nil {
+			attempt >= maxRateLimitRetries || !ok || delay > maxAutomaticRetryAfter || requestCtx.Err() != nil ||
+			(providerErr.RateLimitScope == llm.RateLimitTokensPerMinute && delay == 0) {
 			return llm.Response{}, providerErr
 		}
-		timer := time.NewTimer(delay)
+		retryAt := time.Now().Add(delay)
+		if deadline, ok := requestCtx.Deadline(); ok && !retryAt.Before(deadline) {
+			return llm.Response{}, providerErr
+		}
+		llm.ReportRetry(requestCtx, llm.RetryNotice{Delay: delay, Scope: providerErr.RateLimitScope})
+		timer := time.NewTimer(time.Until(retryAt))
 		select {
 		case <-timer.C:
 		case <-requestCtx.Done():
@@ -150,34 +168,67 @@ func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, e
 				default:
 				}
 			}
-			return llm.Response{}, transportError(requestCtx.Err())
+			interrupted := transportError(requestCtx.Err())
+			interrupted.RateLimitScope = providerErr.RateLimitScope
+			interrupted.RetryAfter = max(0, time.Until(retryAt))
+			return llm.Response{}, interrupted
 		}
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return llm.Response{}, transportError(err)
+		providerErr := transportError(err)
+		providerErr.StatusCode = resp.StatusCode
+		c.logFailure(ctx, req.Tools, resp, providerErr, failureTrace{stage: "response_body"})
+		return llm.Response{}, providerErr
+	}
+	reject := func(reason string, trace failureTrace) (llm.Response, error) {
+		err := failure(reason)
+		err.StatusCode = resp.StatusCode
+		if len(data) <= maxResponseBytes {
+			trace.body = data
+		}
+		c.logFailure(ctx, req.Tools, resp, err, trace)
+		return llm.Response{}, err
 	}
 	if len(data) > maxResponseBytes {
-		return llm.Response{}, failure("response exceeds the 4 MiB limit")
+		return reject("response exceeds the 4 MiB limit", failureTrace{stage: "response_body"})
 	}
 	var result chatResponse
 	if err := json.Unmarshal(data, &result); err != nil {
-		return llm.Response{}, failure("malformed response JSON")
+		trace := failureTrace{stage: "response_json", parseFailed: true}
+		if len(result.Choices) > 0 {
+			trace.choice = &result.Choices[0]
+		}
+		return reject("malformed response JSON or unsupported field types", trace)
 	}
 	if len(result.Choices) == 0 {
-		return llm.Response{}, failure("response has no choices")
+		return reject("response has no choices", failureTrace{stage: "response_message", parseFailed: true})
 	}
 	choice := result.Choices[0]
-	message, err := decodeMessage(choice.Message)
-	if err != nil {
-		return llm.Response{}, err
+	message, decodeErr := decodeMessage(choice.Message)
+	if decodeErr != nil {
+		decodeErr.StatusCode = resp.StatusCode
+		c.logFailure(ctx, req.Tools, resp, decodeErr, failureTrace{stage: "response_message", choice: &choice, parseFailed: true, body: data})
+		return llm.Response{}, decodeErr
 	}
-	if choice.FinishReason == "tool_calls" && len(message.ToolCalls) == 0 {
-		return llm.Response{}, failure("response ended with tool_calls but contained no calls")
-	}
-	if len(message.ToolCalls) != 0 && (choice.FinishReason == "length" || choice.FinishReason == "content_filter") {
-		return llm.Response{}, failure("provider returned an incomplete tool call batch")
+	trace := failureTrace{stage: "finish_reason", choice: &choice}
+	switch choice.FinishReason {
+	case "", "stop": // Some compatible providers omit the reason or use stop for tool calls.
+	case "tool_calls":
+		if len(message.ToolCalls) == 0 {
+			return reject("response ended with tool_calls but contained no calls", trace)
+		}
+	case "length":
+		if len(message.ToolCalls) != 0 {
+			return reject("provider reached the output limit before completing the tool call batch", trace)
+		}
+	case "content_filter":
+		if len(message.ToolCalls) != 0 {
+			return reject("provider filtered the response before completing the tool call batch", trace)
+		}
+	default:
+		return reject("provider returned an unsupported completion finish reason", trace)
 	}
 	return llm.Response{
 		Message:      message,
@@ -189,11 +240,11 @@ func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, e
 func invalid(message string) error {
 	return &llm.ProviderError{Category: llm.ErrInvalidRequest, Message: message}
 }
-func failure(message string) error {
-	return &llm.ProviderError{Category: llm.ErrProvider, Message: message}
+func failure(message string) *llm.ProviderError {
+	return &llm.ProviderError{Category: llm.ErrInvalidResponse, Message: message}
 }
 
-func transportError(err error) error {
+func transportError(err error) *llm.ProviderError {
 	category := llm.ErrProvider
 	var timeout net.Error
 	switch {
@@ -214,12 +265,11 @@ func transportError(err error) error {
 	return &llm.ProviderError{Category: category, Message: message}
 }
 
-func (c *Client) statusError(status int, body []byte, headers http.Header, delay time.Duration) *llm.ProviderError {
+func (c *Client) statusError(status int, details errorDetails, headers http.Header, delay time.Duration) *llm.ProviderError {
 	category := llm.ErrProvider
 	message := ""
 	var rateLimitScope llm.RateLimitScope
 	var retryAfter time.Duration
-	details := providerErrorDetails(body)
 	switch {
 	case status == 400:
 		switch strings.ToLower(details.Code) {
@@ -250,6 +300,9 @@ func (c *Client) statusError(status int, body []byte, headers http.Header, delay
 		message = "the provider returned a server error; try again later"
 	default:
 		message = "the provider rejected the request with an unexpected status"
+	}
+	if category == llm.ErrToolGeneration {
+		message = generationDiagnostic(details)
 	}
 	if category == llm.ErrRateLimited {
 		rateLimitScope = classifyRateLimit(details, headers, c.groq)
@@ -289,14 +342,17 @@ type errorDetails struct {
 	FailedGeneration *json.RawMessage `json:"failed_generation"`
 }
 
-func providerErrorDetails(body []byte) errorDetails {
+func providerErrorDetails(body []byte) (errorDetails, bool) {
 	var envelope struct {
-		Error errorDetails `json:"error"`
+		Error *errorDetails `json:"error"`
 	}
-	if len(body) > 0 && json.Unmarshal(body, &envelope) != nil {
-		return errorDetails{}
+	if len(body) == 0 {
+		return errorDetails{}, false
 	}
-	return envelope.Error
+	if json.Unmarshal(body, &envelope) != nil || envelope.Error == nil {
+		return errorDetails{}, true
+	}
+	return *envelope.Error, false
 }
 
 func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {

@@ -1,6 +1,7 @@
 package openai_compatible
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -97,7 +98,7 @@ func TestGroqRateLimitHeadersUseDocumentedScopes(t *testing.T) {
 	} {
 		headers := make(http.Header)
 		headers.Set(tc.header, tc.value)
-		diagnostic := client.statusError(http.StatusTooManyRequests, nil, headers, time.Second)
+		diagnostic := client.statusError(http.StatusTooManyRequests, errorDetails{}, headers, time.Second)
 		if diagnostic.RateLimitScope != tc.want || !errors.Is(diagnostic, llm.ErrRateLimited) ||
 			strings.Contains(diagnostic.Error(), "private-header-data") {
 			t.Fatalf("%s classified as %#v", tc.header, diagnostic)
@@ -116,6 +117,7 @@ func TestProviderRateLimitRetryUsesClassifiedScope(t *testing.T) {
 		guidance          string
 	}{
 		{"temporary retries once", `{"error":{"message":"Request rate limit reached (RPM)"}}`, "0", 2, 0, "wait for the reset"},
+		{"zero-delay TPM does not retry", `{"error":{"message":"Token rate limit reached (TPM)"}}`, "0", 1, 0, "wait for the reset"},
 		{"long retry hint", `{"error":{"message":"Token rate limit reached (TPM)"}}`, "60", 1, time.Minute, "longer than Boba's automatic retry limit"},
 		{"account quota skips retry", `{"error":{"code":"insufficient_quota"}}`, "1", 1, 0, "check account usage, billing, and limits"},
 		{"daily quota skips retry", `{"error":{"message":"Rate limit reached (RPD)"}}`, "1", 1, 0, "wait for the daily reset"},
@@ -140,6 +142,58 @@ func TestProviderRateLimitRetryUsesClassifiedScope(t *testing.T) {
 				calls.Load() != tc.wantCalls || diagnostic.RetryAfter != tc.wantRetryAfter ||
 				!strings.Contains(err.Error(), tc.guidance) || strings.Contains(err.Error(), testKey) {
 				t.Fatalf("calls = %d, unexpected retry guidance: %#v", calls.Load(), err)
+			}
+		})
+	}
+}
+
+func TestTPMRetryHonorsDelayAndCancellation(t *testing.T) {
+	for _, cancelDuringWait := range []bool{false, true} {
+		name := "waits before retry"
+		if cancelDuringWait {
+			name = "cancellation stops retry"
+		}
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			started := time.Now()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) == 1 {
+					w.Header().Set("Retry-After", "1")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = io.WriteString(w, `{"error":{"message":"Token rate limit reached (TPM)"}}`)
+					return
+				}
+				if time.Since(started) < time.Second {
+					t.Error("provider request retried before the advertised wait")
+				}
+				_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Done."}}]}`)
+			}))
+			defer server.Close()
+			client, err := NewClient(testConfig(server.URL), server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			notices := 0
+			ctx = llm.WithRetryObserver(ctx, func(notice llm.RetryNotice) {
+				notices++
+				if notice.Scope != llm.RateLimitTokensPerMinute || notice.Delay != time.Second {
+					t.Errorf("unexpected retry notice: %+v", notice)
+				}
+				if cancelDuringWait {
+					cancel()
+				}
+			})
+			response, err := client.Complete(ctx, testRequest())
+			if cancelDuringWait {
+				var diagnostic *llm.ProviderError
+				if !errors.Is(err, llm.ErrCanceled) || !errors.As(err, &diagnostic) ||
+					diagnostic.RateLimitScope != llm.RateLimitTokensPerMinute || calls.Load() != 1 || notices != 1 {
+					t.Fatalf("calls=%d notices=%d err=%v", calls.Load(), notices, err)
+				}
+			} else if err != nil || response.Message.Content != "Done." || calls.Load() != 2 || notices != 1 {
+				t.Fatalf("calls=%d notices=%d err=%v", calls.Load(), notices, err)
 			}
 		})
 	}

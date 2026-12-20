@@ -26,9 +26,10 @@ import (
 // CaptureOptions supplies a local warning sink and optional credential to redact.
 // Credentials are never included in capture metadata.
 type CaptureOptions struct {
-	Warn           func(string)
-	ProviderKeyEnv string
-	ProviderKey    string
+	ExecutionProfile string
+	Warn             func(string)
+	ProviderKeyEnv   string
+	ProviderKey      string
 }
 
 func (o CaptureOptions) warning(message string) {
@@ -48,6 +49,7 @@ type commandCapture struct {
 
 type executionProvenance struct {
 	OS, Architecture, Git, ExecutableGoVersion string
+	ExecutionProfile                           string `json:",omitempty"`
 }
 
 type streamCapture struct {
@@ -232,7 +234,10 @@ func (c *commandCapture) run(ctx context.Context, cmd *exec.Cmd) error {
 	}
 	e.Executable, e.WorkingDirectory = scrub.text(cmd.Path), scrub.text(workingDirectory)
 	e.Arguments = scrub.arguments(cmd.Args[1:])
-	e.Provenance, _ = json.Marshal(executionProvenance{runtime.GOOS, runtime.GOARCH, gitState, executableGoVersion})
+	e.Provenance, _ = json.Marshal(executionProvenance{
+		OS: runtime.GOOS, Architecture: runtime.GOARCH, Git: gitState,
+		ExecutableGoVersion: executableGoVersion, ExecutionProfile: c.options.ExecutionProfile,
+	})
 	c.matchable = e.Executable == cmd.Path && e.WorkingDirectory == workingDirectory &&
 		slices.Equal(e.Arguments, cmd.Args[1:])
 	if e.Outcome == CapsuleExecutionFailed {

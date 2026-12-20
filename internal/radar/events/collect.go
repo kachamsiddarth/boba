@@ -279,7 +279,19 @@ func (s *Store) RecordCapturedExecution(ctx context.Context, repo Repository, ki
 }
 
 func (s *Store) recordExecution(ctx context.Context, repo Repository, kind, command string, run func(context.Context) error, capture *commandCapture) error {
-	if (kind != "TEST" || command != "go test ./...") && (kind != "BUILD" || command != "boba tools build") {
+	switch {
+	case kind == "TEST" && command == "go test ./...":
+	case kind == "TEST" && capture != nil && capture.options.ExecutionProfile == "agent_go":
+		target, prefixed := strings.CutPrefix(command, "go test ")
+		if _, valid := commandrun.GoTestDirectory(target); !prefixed || !valid {
+			return errors.New("unsupported Radar execution source")
+		}
+		scrub := newCaptureRedactor(os.Environ(), capture.options.ProviderKeyEnv, capture.options.ProviderKey)
+		if scrub.text(target) != target {
+			command = "go test " + redacted
+		}
+	case kind == "BUILD" && (command == "boba tools build" || command == "go build ./..."):
+	default:
 		return errors.New("unsupported Radar execution source")
 	}
 	origin, err := repo.open()

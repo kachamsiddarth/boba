@@ -1,4 +1,4 @@
-// Package filesystem implements bounded, read-only project inspection.
+// Package filesystem implements bounded workspace inspection and edits.
 package filesystem
 
 import (
@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode/utf8"
 )
@@ -34,9 +35,25 @@ func localPath(input string) (string, error) {
 
 func hidden(name string) bool {
 	lower := strings.ToLower(name)
-	return lower == ".git" || lower == ".ssh" || lower == ".env" || strings.HasPrefix(lower, ".env.") ||
-		strings.HasSuffix(lower, ".db") || strings.HasSuffix(lower, ".db-wal") ||
-		strings.HasSuffix(lower, ".db-shm") || strings.HasSuffix(lower, ".db-journal")
+	switch lower {
+	case ".git", ".gitconfig", ".git-credentials", ".ssh", ".aws", ".azure", ".gnupg", ".docker", ".kube",
+		".netrc", "_netrc", ".npmrc", ".env", ".envrc", ".boba", "credentials", "credentials.json",
+		"secrets", "secrets.json", "secrets.yaml", "secrets.yml":
+		return true
+	}
+	if strings.HasPrefix(lower, ".env.") || strings.HasPrefix(lower, ".boba-write-") ||
+		(runtime.GOOS == "windows" && strings.Contains(lower, "~")) {
+		return true
+	}
+	database := lower
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		database = strings.TrimSuffix(database, suffix)
+	}
+	switch filepath.Ext(database) {
+	case ".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12", ".pfx":
+		return true
+	}
+	return false
 }
 
 func inspect(root *os.Root, path string) (fs.FileInfo, error) {

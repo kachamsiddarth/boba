@@ -105,11 +105,19 @@ func TestConversationUsesApplicationRuntime(t *testing.T) {
 				answer = "y"
 			}
 			m.key(tea.KeyPressMsg{Text: answer})
-			m.Update(nextEvent(t, m))
 			resultLabel := "Tool result"
 			if !approve {
 				resultLabel = "Tool error"
 			}
+			completed := nextEvent(t, m)
+			if _, ok := completed.(toolResultReceived); !ok {
+				t.Fatalf("first event after approval was %T, want the completed tool result", completed)
+			}
+			m.Update(completed)
+			if !strings.Contains(m.View().Content, resultLabel) {
+				t.Fatalf("missing live %s", resultLabel)
+			}
+			m.Update(nextEvent(t, m))
 			if !strings.Contains(ansi.Strip(m.View().Content), "First answer") || !strings.Contains(m.View().Content, resultLabel) {
 				t.Fatalf("missing tool result or assistant response in %q", m.View().Content)
 			}

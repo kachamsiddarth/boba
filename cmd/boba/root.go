@@ -16,7 +16,7 @@ func newRootCommand(out, errOut io.Writer, lookup func(string) (string, bool)) *
 		Use:               "boba",
 		Version:           app.Version,
 		Short:             "Your LLM. Your Tools. Your Runtime.",
-		Long:              "Boba is a Go-powered AI agent runtime and developer-agent platform.\nSend a message to a configured model with run.",
+		Long:              "Boba is a Go-powered AI agent runtime and developer-agent platform.\nOpen the interactive terminal with boba tui. Send one message with boba run.\nUse --config to select a YAML configuration file.",
 		Args:              cobra.NoArgs,
 		SilenceErrors:     true,
 		SilenceUsage:      true,

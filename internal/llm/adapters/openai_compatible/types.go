@@ -39,6 +39,7 @@ type chatRequest struct {
 	Tools             []chatTool    `json:"tools,omitempty"`
 	ToolChoice        string        `json:"tool_choice,omitempty"`
 	ParallelToolCalls *bool         `json:"parallel_tool_calls,omitempty"`
+	IncludeReasoning  *bool         `json:"include_reasoning,omitempty"`
 }
 
 func encodeMessage(message llm.Message) (chatMessage, error) {
@@ -75,14 +76,22 @@ func encodeMessage(message llm.Message) (chatMessage, error) {
 	return wire, nil
 }
 
-func decodeMessage(wire chatMessage) (llm.Message, error) {
-	if wire.Role != "assistant" || (strings.TrimSpace(wire.Content) == "" && len(wire.ToolCalls) == 0) {
-		return llm.Message{}, failure("response must contain assistant text or tool calls")
+func decodeMessage(wire chatMessage) (llm.Message, *llm.ProviderError) {
+	if wire.Role != "assistant" || wire.ToolCallID != "" {
+		return llm.Message{}, failure("expected an assistant message without a tool result ID")
+	}
+	if strings.TrimSpace(wire.Content) == "" && len(wire.ToolCalls) == 0 {
+		return llm.Message{}, failure("assistant message contained no usable text or tool calls")
 	}
 	message := llm.Message{Role: llm.RoleAssistant, Content: wire.Content}
 	for _, call := range wire.ToolCalls {
-		if call.Type != "function" || strings.TrimSpace(call.ID) == "" || strings.TrimSpace(call.Function.Name) == "" || call.Function.Arguments == nil {
-			return llm.Message{}, failure("malformed assistant tool call")
+		switch {
+		case call.Type != "function":
+			return llm.Message{}, failure("unsupported assistant tool call type")
+		case strings.TrimSpace(call.ID) == "":
+			return llm.Message{}, failure("assistant tool call is missing its ID")
+		case strings.TrimSpace(call.Function.Name) == "" || call.Function.Arguments == nil:
+			return llm.Message{}, failure("assistant tool call is missing its function name or arguments")
 		}
 		message.ToolCalls = append(message.ToolCalls, llm.ToolCall{
 			ID: call.ID, Name: call.Function.Name, Arguments: json.RawMessage(*call.Function.Arguments),
@@ -91,12 +100,14 @@ func decodeMessage(wire chatMessage) (llm.Message, error) {
 	return message, nil
 }
 
+type chatChoice struct {
+	Message      chatMessage `json:"message"`
+	FinishReason string      `json:"finish_reason"`
+}
+
 type chatResponse struct {
-	Choices []struct {
-		Message      chatMessage `json:"message"`
-		FinishReason string      `json:"finish_reason"`
-	} `json:"choices"`
-	Usage struct {
+	Choices []chatChoice `json:"choices"`
+	Usage   struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
 		TotalTokens      int `json:"total_tokens"`

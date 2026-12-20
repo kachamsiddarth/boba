@@ -50,7 +50,7 @@ func TestGroqToolContinuationRecoversOnceWithoutReexecuting(t *testing.T) {
 				t.Fatal(err)
 			}
 			var requests atomic.Int32
-			var rejectedRequest []byte
+			var rejectedRequest continuationRequest
 			wantResult := fileText
 			if tc.deny {
 				wantResult = "Tool error: " + tools.ErrPermissionDenied.Error()
@@ -81,6 +81,14 @@ func TestGroqToolContinuationRecoversOnceWithoutReexecuting(t *testing.T) {
 						{"id":"call_bad","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}
 					]},"finish_reason":"tool_calls"}]}`, string(firstArgs))
 				case 2, 3:
+					if n == 3 {
+						if len(request.Messages) == 0 || request.Messages[0].Role != "system" ||
+							!strings.Contains(request.Messages[0].Content, "Do not repeat completed operations") {
+							t.Error("generation retry omitted the corrective instruction")
+						} else {
+							request.Messages = request.Messages[1:]
+						}
+					}
 					want := []continuationMessage{
 						{Role: "tool", ToolCallID: "call_read", Content: wantResult},
 						{Role: "tool", ToolCallID: "call_unknown", Content: "Tool error: " + tools.ErrUnknownTool.Error()},
@@ -100,11 +108,15 @@ func TestGroqToolContinuationRecoversOnceWithoutReexecuting(t *testing.T) {
 							}
 						}
 					}
-					if n == 3 && !bytes.Equal(data, rejectedRequest) {
-						t.Error("generation retry changed the completed transcript")
+					if n == 3 {
+						retry, _ := json.Marshal(request)
+						original, _ := json.Marshal(rejectedRequest)
+						if !bytes.Equal(retry, original) {
+							t.Error("generation retry changed more than the corrective instruction")
+						}
 					}
 					if tc.rejection != "" && (n == 2 || tc.repeat) {
-						rejectedRequest = data
+						rejectedRequest = request
 						w.WriteHeader(http.StatusBadRequest)
 						_, _ = io.WriteString(w, tc.rejection)
 						return
