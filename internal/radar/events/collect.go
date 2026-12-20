@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"boba/internal/commandrun"
 	"boba/internal/config"
 	"boba/internal/radar/indexing"
 	"boba/internal/tools/git"
@@ -268,11 +269,25 @@ func MatchRepository(cfg config.Radar, directory string) (Repository, bool) {
 // RecordExecution wraps an explicitly requested command. It records no raw
 // arguments, environment or output, and never retries the command.
 func (s *Store) RecordExecution(ctx context.Context, repo Repository, kind, command string, run func() error) error {
+	return s.recordExecution(ctx, repo, kind, command, func(context.Context) error { return run() }, nil)
+}
+
+// RecordCapturedExecution keeps Radar's existing event identity and preserves
+// the command result if capture or event storage fails.
+func (s *Store) RecordCapturedExecution(ctx context.Context, repo Repository, kind, command string, opts CaptureOptions, run func(context.Context) error) error {
+	return s.recordExecution(ctx, repo, kind, command, run, &commandCapture{options: opts})
+}
+
+func (s *Store) recordExecution(ctx context.Context, repo Repository, kind, command string, run func(context.Context) error, capture *commandCapture) error {
 	if (kind != "TEST" || command != "go test ./...") && (kind != "BUILD" || command != "boba tools build") {
 		return errors.New("unsupported Radar execution source")
 	}
 	origin, err := repo.open()
 	if err != nil {
+		if capture != nil {
+			capture.options.warning("Radar could not prepare execution recording for this checkout.")
+			return run(ctx)
+		}
 		return err
 	}
 	dependencyState := func(check context.Context) map[string]string {
@@ -302,9 +317,19 @@ func (s *Store) RecordExecution(ctx context.Context, repo Repository, kind, comm
 			Branch: branch, Commit: commit, Fingerprint: digest(id + suffix), Data: data}
 	}
 	if err := s.append(ctx, repo.ID, []Event{event("STARTED", Metadata{})}, nil); err != nil {
+		if capture != nil {
+			capture.options.warning("Radar could not record the execution start. Bug Capsule capture was skipped.")
+			return run(ctx)
+		}
 		return err
 	}
-	runErr := run()
+	runContext := ctx
+	if capture != nil {
+		capture.root = origin
+		capture.execution = CapsuleExecution{OperationID: id, RepositoryID: repo.ID}
+		runContext = commandrun.WithRecorder(ctx, capture.run)
+	}
+	runErr := run(runContext)
 	finished, outcome, exitCode := "PASSED", "command succeeded", 0
 	if runErr != nil {
 		finished, outcome, exitCode = "FAILED", "command failed before an exit status was available", -1
@@ -318,11 +343,26 @@ func (s *Store) RecordExecution(ctx context.Context, repo Repository, kind, comm
 	}
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	data := Metadata{Outcome: outcome, ExitCode: &exitCode, DurationMS: max(0, s.now().Sub(begin).Milliseconds())}
+	end := s.now()
+	if capture != nil && !capture.execution.FinishedAt.IsZero() {
+		end = capture.execution.FinishedAt
+	}
+	data := Metadata{Outcome: outcome, ExitCode: &exitCode, DurationMS: max(0, end.Sub(begin).Milliseconds())}
 	if after := dependencyState(persist); before != nil && after != nil {
 		data.Paths = changed(before, after)
 	}
-	return errors.Join(runErr, s.append(persist, repo.ID, []Event{event(finished, data)}, nil))
+	terminal := event(finished, data)
+	recordErr := s.append(persist, repo.ID, []Event{terminal}, nil)
+	if capture == nil {
+		return errors.Join(runErr, recordErr)
+	}
+	if recordErr != nil {
+		capture.options.warning("Radar could not record the execution outcome.")
+	}
+	if runErr != nil {
+		s.saveFailedCapture(ctx, kind, capture, digest(id+"STARTED"), terminal.Fingerprint)
+	}
+	return runErr
 }
 
 func RunGoTests(ctx context.Context, repo Repository, output io.Writer) error {
@@ -344,5 +384,5 @@ func RunGoTests(ctx context.Context, repo Repository, output io.Writer) error {
 		}
 	}
 	cmd.Env = append(cmd.Env, "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off", "GOWORK=off", "GOVCS=*:off", "GOFLAGS=-mod=readonly")
-	return cmd.Run()
+	return commandrun.Run(ctx, cmd)
 }

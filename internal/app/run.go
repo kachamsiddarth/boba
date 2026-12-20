@@ -14,6 +14,7 @@ import (
 	"boba/internal/integrations"
 	"boba/internal/llm"
 	"boba/internal/permissions"
+	"boba/internal/radar/events"
 	"boba/internal/tools"
 )
 
@@ -28,6 +29,7 @@ type RunService struct {
 	custom       *customtools.Group
 	customStore  customtools.Store
 	radarEvents  config.Radar
+	radarCapture events.CaptureOptions
 	registry     *tools.Registry
 	policy       permissions.PolicyEngine
 }

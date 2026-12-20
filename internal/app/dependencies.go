@@ -19,6 +19,7 @@ import (
 	"boba/internal/llm"
 	"boba/internal/llm/adapters/openai_compatible"
 	"boba/internal/permissions"
+	"boba/internal/radar/events"
 	"boba/internal/radar/sidecar"
 	"boba/internal/tools"
 	"boba/internal/tools/calculator"
@@ -43,6 +44,7 @@ type Application struct {
 	customStore       customtools.Store
 	radarSidecar      *sidecar.Manager
 	radarEvents       config.Radar
+	radarCapture      events.CaptureOptions
 }
 
 type Option func(*Application)
@@ -129,6 +131,9 @@ func New(cfg config.Config, logOutput io.Writer, options ...Option) (*Applicatio
 		effectivePolicy = customApprovalPolicy{policy}
 	}
 	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: effectivePolicy, selector: selector, githubConfig: cfg.Integrations.GitHub, customStore: store, radarEvents: cfg.Radar}
+	if cfg.LLM != nil {
+		a.radarCapture.ProviderKeyEnv = cfg.LLM.APIKeyEnv
+	}
 	for _, option := range options {
 		option(a)
 	}
@@ -164,7 +169,11 @@ func (a *Application) BuildRunService(cfg *config.LLM, getenv func(string) strin
 	if err != nil {
 		return nil, err
 	}
-	return a.newWorkspaceRunService(provider, cfg.Model, approval)
+	service, err := a.newWorkspaceRunService(provider, cfg.Model, approval)
+	if err == nil && a.radarEvents.EventsEnabled {
+		service.radarCapture.ProviderKey = apiKey
+	}
+	return service, err
 }
 
 func (a *Application) newWorkspaceRunService(provider llm.Provider, model string, approval permissions.ApprovalHandler) (*RunService, error) {
@@ -197,6 +206,7 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 	service.custom = custom
 	service.customStore = a.customStore
 	service.radarEvents = a.radarEvents
+	service.radarCapture = a.radarCapture
 	return service, nil
 }
 
@@ -227,7 +237,7 @@ func (a *Application) ManageTools(ctx context.Context, action string, args []str
 	if err != nil {
 		return err
 	}
-	return recordRadarBuild(ctx, a.radarEvents, action, args, out, func() error {
+	return recordRadarBuild(ctx, a.radarEvents, a.radarCapture, action, args, out, func(ctx context.Context) error {
 		return customtools.Manage(ctx, a.customStore, registry.Definitions(), action, args, out, prompt)
 	})
 }
@@ -249,7 +259,7 @@ func (s *RunService) ManageTools(ctx context.Context, action string, args []stri
 			builtins = append(builtins, d)
 		}
 	}
-	return recordRadarBuild(ctx, s.radarEvents, action, args, out, func() error {
+	return recordRadarBuild(ctx, s.radarEvents, s.radarCapture, action, args, out, func(ctx context.Context) error {
 		return customtools.Manage(ctx, s.customStore, builtins, action, args, out, prompt)
 	})
 }

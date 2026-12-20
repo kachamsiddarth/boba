@@ -17,8 +17,9 @@ import (
 func newRadarEventCommand(configPath *string) *cobra.Command {
 	root := &cobra.Command{Use: "radar", Short: "Monitor local engineering events", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() }}
+	loadConfig := func() (config.Config, error) { return config.Load(*configPath, nil, "") }
 	load := func() (config.Radar, error) {
-		cfg, err := config.Load(*configPath, nil, "")
+		cfg, err := loadConfig()
 		return cfg.Radar, err
 	}
 	var detach bool
@@ -54,34 +55,41 @@ func newRadarEventCommand(configPath *string) *cobra.Command {
 	root.AddCommand(start)
 	root.AddCommand(&cobra.Command{Use: "test <configured-checkout>", Short: "Run Go tests in a trusted configured checkout and record the outcome", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := load()
+			cfg, err := loadConfig()
 			if err != nil {
 				return err
 			}
-			repo, ok := events.MatchRepository(cfg, args[0])
-			if !cfg.EventsEnabled || !ok {
+			repo, ok := events.MatchRepository(cfg.Radar, args[0])
+			if !cfg.Radar.EventsEnabled || !ok {
 				return errors.New("select a configured Radar event checkout")
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Minute)
+			defer cancel()
+			run := func(ctx context.Context) error { return events.RunGoTests(ctx, repo, cmd.OutOrStdout()) }
+			opts := events.CaptureOptions{Warn: func(message string) { fmt.Fprintln(cmd.ErrOrStderr(), message) }}
+			if cfg.LLM != nil {
+				opts.ProviderKeyEnv = cfg.LLM.APIKeyEnv
 			}
 			path, err := events.DefaultPath()
 			if err != nil {
-				return err
+				opts.Warn("Radar could not record this test.")
+				return run(ctx)
 			}
-			store, err := events.Open(cmd.Context(), path)
+			store, err := events.Open(ctx, path)
 			if err != nil {
-				return err
+				opts.Warn("Radar could not record this test.")
+				return run(ctx)
 			}
 			defer store.Close()
-			ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Minute)
-			defer cancel()
-			enabled, err := store.ExecutionEnabled(ctx, cfg.ExecutionCollector)
+			enabled, err := store.ExecutionEnabled(ctx, cfg.Radar.ExecutionCollector)
 			if err != nil {
-				return err
+				opts.Warn("Radar could not record this test.")
+				return run(ctx)
 			}
-			run := func() error { return events.RunGoTests(ctx, repo, cmd.OutOrStdout()) }
 			if !enabled {
-				return run()
+				return run(ctx)
 			}
-			return store.RecordExecution(ctx, repo, "TEST", "go test ./...", run)
+			return store.RecordCapturedExecution(ctx, repo, "TEST", "go test ./...", opts, run)
 		}})
 	for _, action := range []string{"repos", "status", "health", "stop", "pause", "resume", "events", "findings", "finding", "resolve", "dismiss", "git-on", "git-off", "execution-on", "execution-off"} {
 		root.AddCommand(&cobra.Command{Use: action, Short: "Radar event " + action,
