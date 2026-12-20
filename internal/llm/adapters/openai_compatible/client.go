@@ -21,7 +21,6 @@ const maxResponseBytes = 4 << 20
 const maxErrorBodyBytes = 16 << 10
 const maxRateLimitRetries = 1
 const maxAutomaticRetryAfter = 15 * time.Second
-const maxDiscardedErrorBody = 4 << 10
 
 type Config struct {
 	BaseURL string
@@ -127,15 +126,20 @@ func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, e
 		if err != nil {
 			return llm.Response{}, transportError(err)
 		}
-		if resp.StatusCode != http.StatusTooManyRequests || attempt >= maxRateLimitRetries {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			break
+		}
+		errorBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes+1))
+		_ = resp.Body.Close()
+		if readErr != nil || len(errorBody) > maxErrorBodyBytes {
+			errorBody = nil
 		}
 		delay, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		if !ok || delay > maxAutomaticRetryAfter || requestCtx.Err() != nil {
-			break
+		providerErr := c.statusError(resp.StatusCode, errorBody, resp.Header, delay)
+		if resp.StatusCode != http.StatusTooManyRequests || providerErr.RateLimitScope.QuotaExhausted() ||
+			attempt >= maxRateLimitRetries || !ok || delay > maxAutomaticRetryAfter || requestCtx.Err() != nil {
+			return llm.Response{}, providerErr
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiscardedErrorBody))
-		_ = resp.Body.Close()
 		timer := time.NewTimer(delay)
 		select {
 		case <-timer.C:
@@ -150,13 +154,6 @@ func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, e
 		}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errorBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes+1))
-		if len(errorBody) > maxErrorBodyBytes {
-			errorBody = nil
-		}
-		return llm.Response{}, statusError(resp.StatusCode, errorBody, resp.Header, time.Now())
-	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return llm.Response{}, transportError(err)
@@ -217,25 +214,26 @@ func transportError(err error) error {
 	return &llm.ProviderError{Category: category, Message: message}
 }
 
-func statusError(status int, body []byte, headers http.Header, now time.Time) error {
+func (c *Client) statusError(status int, body []byte, headers http.Header, delay time.Duration) *llm.ProviderError {
 	category := llm.ErrProvider
 	message := ""
 	var rateLimitScope llm.RateLimitScope
 	var retryAfter time.Duration
+	details := providerErrorDetails(body)
 	switch {
 	case status == 400:
-		details := providerErrorDetails(body)
 		switch strings.ToLower(details.Code) {
 		case "invalid_api_key", "incorrect_api_key", "authentication_error", "unauthorized":
 			category = llm.ErrAuthentication
 			message = "check the configured API key and account permissions"
-		case "rate_limit_exceeded", "insufficient_quota":
+		case "rate_limit_exceeded":
 			category = llm.ErrRateLimited
-			message = "check the provider's rate, quota, and usage limits"
 		case "failed_generation", "tool_use_failed":
 			category = llm.ErrToolGeneration
 		default:
-			if strings.EqualFold(details.Type, "invalid_request_error") && details.FailedGeneration != nil {
+			if usageQuotaExhausted(details) {
+				category = llm.ErrRateLimited
+			} else if strings.EqualFold(details.Type, "invalid_request_error") && details.FailedGeneration != nil {
 				category = llm.ErrToolGeneration
 			} else {
 				category = llm.ErrInvalidRequest
@@ -247,19 +245,23 @@ func statusError(status int, body []byte, headers http.Header, now time.Time) er
 		message = "check the configured API key and account or model permissions"
 	case status == 429:
 		category = llm.ErrRateLimited
-		rateLimitScope = classifyRateLimit(body, headers)
-		message = rateLimitMessage(rateLimitScope)
-		retryAfter, _ = parseRetryAfter(headers.Get("Retry-After"), now)
-		if retryAfter > maxAutomaticRetryAfter {
-			message += "; provider requested a wait longer than Boba's automatic retry limit"
-		} else if retryAfter > 0 {
-			message += "; provider requested a wait of " + retryAfter.String()
-		}
 	case status >= 500 && status <= 599:
 		category = llm.ErrUnavailable
 		message = "the provider returned a server error; try again later"
 	default:
 		message = "the provider rejected the request with an unexpected status"
+	}
+	if category == llm.ErrRateLimited {
+		rateLimitScope = classifyRateLimit(details, headers, c.groq)
+		message = rateLimitMessage(rateLimitScope)
+		if status == http.StatusTooManyRequests && !rateLimitScope.QuotaExhausted() {
+			retryAfter = delay
+			if retryAfter > maxAutomaticRetryAfter {
+				message += "; provider requested a wait longer than Boba's automatic retry limit"
+			} else if retryAfter > 0 {
+				message += "; provider requested a wait of " + retryAfter.String()
+			}
+		}
 	}
 	return &llm.ProviderError{Category: category, StatusCode: status, Message: message, RetryAfter: retryAfter, RateLimitScope: rateLimitScope}
 }
@@ -323,22 +325,36 @@ func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
 	return delay, true
 }
 
-func classifyRateLimit(body []byte, headers http.Header) llm.RateLimitScope {
-	message := strings.ToLower(providerErrorDetails(body).Message)
+func usageQuotaExhausted(details errorDetails) bool {
+	switch strings.ToLower(details.Code) {
+	case "insufficient_quota", "credit_balance_exhausted", "organization_spend_limit_exceeded",
+		"project_spend_limit_exceeded", "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded":
+		return true
+	default:
+		return strings.EqualFold(details.Type, "insufficient_quota")
+	}
+}
+
+func classifyRateLimit(details errorDetails, headers http.Header, groq bool) llm.RateLimitScope {
+	message := strings.ToLower(details.Message)
 	switch {
-	case strings.Contains(message, "tokens per minute"), strings.Contains(message, "token per minute"), strings.Contains(message, "(tpm)"):
-		return llm.RateLimitTokensPerMinute
-	case strings.Contains(message, "requests per minute"), strings.Contains(message, "request per minute"), strings.Contains(message, "(rpm)"):
-		return llm.RateLimitRequestsPerMinute
+	case usageQuotaExhausted(details):
+		return llm.RateLimitUsageQuota
 	case strings.Contains(message, "tokens per day"), strings.Contains(message, "token per day"), strings.Contains(message, "(tpd)"):
 		return llm.RateLimitTokensPerDay
 	case strings.Contains(message, "requests per day"), strings.Contains(message, "request per day"), strings.Contains(message, "(rpd)"):
 		return llm.RateLimitRequestsPerDay
-	case strings.TrimSpace(headers.Get("X-RateLimit-Remaining-Tokens")) == "0":
+	case strings.Contains(message, "daily quota"), strings.Contains(message, "daily usage limit"), strings.Contains(message, "daily rate limit"), strings.Contains(message, "daily limit exceeded"):
+		return llm.RateLimitDailyQuota
+	case strings.Contains(message, "tokens per minute"), strings.Contains(message, "token per minute"), strings.Contains(message, "(tpm)"):
 		return llm.RateLimitTokensPerMinute
-	case strings.TrimSpace(headers.Get("X-RateLimit-Remaining-Requests")) == "0":
-		// Groq documents this header as requests per day, not per minute.
+	case strings.Contains(message, "requests per minute"), strings.Contains(message, "request per minute"), strings.Contains(message, "(rpm)"):
+		return llm.RateLimitRequestsPerMinute
+	case groq && strings.TrimSpace(headers.Get("X-RateLimit-Remaining-Requests")) == "0":
+		// Groq documents its request and token counters as RPD and TPM.
 		return llm.RateLimitRequestsPerDay
+	case groq && strings.TrimSpace(headers.Get("X-RateLimit-Remaining-Tokens")) == "0":
+		return llm.RateLimitTokensPerMinute
 	default:
 		return llm.RateLimitUnknown
 	}
@@ -354,7 +370,11 @@ func rateLimitMessage(scope llm.RateLimitScope) string {
 		return "the provider's request-per-day quota was reached; wait for the daily reset or check account limits"
 	case llm.RateLimitTokensPerDay:
 		return "the provider's token-per-day quota was reached; wait for the daily reset or check account limits"
+	case llm.RateLimitDailyQuota:
+		return "the provider's daily quota was reached; wait for the daily reset or check account limits"
+	case llm.RateLimitUsageQuota:
+		return "the provider's usage quota was exhausted; check account usage, billing, and limits"
 	default:
-		return "the provider rate limit was reached; check request, token, and daily quotas"
+		return "the provider did not identify which limit was reached; check the provider's usage limits before retrying"
 	}
 }
