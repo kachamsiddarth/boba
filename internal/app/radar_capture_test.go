@@ -109,6 +109,11 @@ func TestRadarCapturesSDKBuildThroughBothManagers(t *testing.T) {
 				recorded[2].Data.Operation != e[0].OperationID {
 				t.Fatalf("build event history: %+v %v", recorded, err)
 			}
+			attempts, err := s.CapsuleExecutions(ctx, c[0].ID, 0, 10)
+			if err != nil || len(attempts) != 2 || attempts[0].Outcome != events.CapsuleExecutionPassed ||
+				attempts[0].OperationID != recorded[0].Data.Operation || attempts[1].OperationID != e[0].OperationID {
+				t.Fatalf("build recovery evidence: %+v %v", attempts, err)
+			}
 		})
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,11 @@ type commandCapture struct {
 	execution CapsuleExecution
 	stdout    CapsuleOutput
 	stderr    CapsuleOutput
+	matchable bool
+}
+
+type executionProvenance struct {
+	OS, Architecture, Git, ExecutableGoVersion string
 }
 
 type streamCapture struct {
@@ -202,7 +208,7 @@ func (c *commandCapture) run(ctx context.Context, cmd *exec.Cmd) error {
 	runErr := cmd.Run()
 	e.FinishedAt = time.Now().UTC()
 	e.Outcome, e.ExitCode = captureOutcome(ctx, cmd, runErr)
-	if e.Outcome != CapsuleExecutionFailed {
+	if e.Outcome != CapsuleExecutionFailed && e.Outcome != CapsuleExecutionPassed {
 		return runErr
 	}
 
@@ -226,9 +232,11 @@ func (c *commandCapture) run(ctx context.Context, cmd *exec.Cmd) error {
 	}
 	e.Executable, e.WorkingDirectory = scrub.text(cmd.Path), scrub.text(workingDirectory)
 	e.Arguments = scrub.arguments(cmd.Args[1:])
-	e.Provenance, _ = json.Marshal(struct {
-		OS, Architecture, Git, ExecutableGoVersion string
-	}{runtime.GOOS, runtime.GOARCH, gitState, executableGoVersion})
-	c.stdout, c.stderr = stdout.output("stdout", scrub), stderr.output("stderr", scrub)
+	e.Provenance, _ = json.Marshal(executionProvenance{runtime.GOOS, runtime.GOARCH, gitState, executableGoVersion})
+	c.matchable = e.Executable == cmd.Path && e.WorkingDirectory == workingDirectory &&
+		slices.Equal(e.Arguments, cmd.Args[1:])
+	if e.Outcome == CapsuleExecutionFailed {
+		c.stdout, c.stderr = stdout.output("stdout", scrub), stderr.output("stderr", scrub)
+	}
 	return runErr
 }

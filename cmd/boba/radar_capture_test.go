@@ -16,7 +16,7 @@ import (
 	"boba/internal/radar/events"
 )
 
-func TestRadarTestCommandCapturesFailedGoProcess(t *testing.T) {
+func TestRadarTestCommandCapturesFailureAndRecoveryCandidate(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("Go toolchain unavailable")
 	}
@@ -84,5 +84,14 @@ func TestRadarTestCommandCapturesFailedGoProcess(t *testing.T) {
 	if err != nil || len(rows) != 4 || rows[0].Kind != "TEST_PASSED" || rows[2].Kind != "TEST_FAILED" ||
 		rows[2].Data.Operation != e[0].OperationID {
 		t.Fatalf("test event history: %+v %v", rows, err)
+	}
+	attempts, err := s.CapsuleExecutions(ctx, c[0].ID, 0, 10)
+	if err != nil || len(attempts) != 2 || attempts[0].Outcome != events.CapsuleExecutionPassed ||
+		attempts[0].OperationID != rows[0].Data.Operation || attempts[1].OperationID != e[0].OperationID {
+		t.Fatalf("test recovery evidence: %+v %v", attempts, err)
+	}
+	current, err := s.Capsule(ctx, c[0].ID)
+	if err != nil || current.Status != events.CapsuleOpen {
+		t.Fatalf("candidate changed capsule status: %+v %v", current, err)
 	}
 }
