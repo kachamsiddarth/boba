@@ -344,6 +344,15 @@ Git provenance may be partial or unknown when inspection is unavailable or
 the repository changes during execution. Persistence problems are reported
 separately from the original command result, including partially saved evidence.
 
+A successful Go test or SDK build can add a recovery candidate to an open
+or investigating Bug Capsule. Radar requires the same checkout, Go executable
+path, argument vector, and repository-relative working directory as the
+original failure. Build output paths and flags are part of the comparison.
+If more than one eligible capsule matches, Radar leaves the pass unassociated.
+The candidate records which available revision, branch, dirty state, and
+toolchain details changed. It stores the passing execution and its history
+entry together without saving successful output or changing capsule status.
+
 ### Storage, process control, and findings
 
 The event database lives under your user configuration directory. On Windows

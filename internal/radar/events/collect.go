@@ -361,6 +361,8 @@ func (s *Store) recordExecution(ctx context.Context, repo Repository, kind, comm
 	}
 	if runErr != nil {
 		s.saveFailedCapture(ctx, kind, capture, digest(id+"STARTED"), terminal.Fingerprint)
+	} else if capture.matchable && capture.execution.Outcome == CapsuleExecutionPassed {
+		s.savePassedCapture(ctx, kind, capture)
 	}
 	return runErr
 }
