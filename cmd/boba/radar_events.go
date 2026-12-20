@@ -114,6 +114,7 @@ func newRadarEventCommand(configPath *string) *cobra.Command {
 				return err
 			}})
 	}
+	addRadarCapsuleCommands(root, loadConfig)
 	return root
 }
 

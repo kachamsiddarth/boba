@@ -76,8 +76,39 @@ func (s *Store) CapsuleEventLinks(ctx context.Context, id string, before int64, 
 
 // AppendCapsuleHistory adds a note or records an explicit status change. A
 // change requires the expected previous status and commits with the history.
-// Decisions about which transitions to offer belong to the future caller.
+// Lifecycle rules belong to the application service.
 func (s *Store) AppendCapsuleHistory(ctx context.Context, id string, entry CapsuleHistoryEntry) error {
+	return s.appendCapsuleHistory(ctx, id, entry, nil)
+}
+
+// CapsuleLifecycleState reads the status and latest lifecycle history ID in
+// one snapshot. Evidence notes do not invalidate an outstanding confirmation.
+func (s *Store) CapsuleLifecycleState(ctx context.Context, id string) (CapsuleStatus, int64, error) {
+	if !validCapsuleToken(id) {
+		return "", 0, ErrInvalidCapsule
+	}
+	var status CapsuleStatus
+	var revision int64
+	err := s.db.QueryRowContext(ctx, `SELECT status,
+ (SELECT coalesce(max(id),0) FROM capsule_history WHERE capsule_id=c.id AND new_status IS NOT NULL)
+ FROM capsules c WHERE c.id=?`, id).Scan(&status, &revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, ErrCapsuleNotFound
+	}
+	if err != nil {
+		return "", 0, ErrStore
+	}
+	return status, revision, nil
+}
+
+func (s *Store) TransitionCapsule(ctx context.Context, id string, entry CapsuleHistoryEntry, revision int64) error {
+	if revision < 0 || entry.PreviousStatus == "" || entry.NewStatus == "" {
+		return ErrInvalidCapsule
+	}
+	return s.appendCapsuleHistory(ctx, id, entry, &revision)
+}
+
+func (s *Store) appendCapsuleHistory(ctx context.Context, id string, entry CapsuleHistoryEntry, revision *int64) error {
 	if !validCapsuleToken(id) || !validCapsuleToken(entry.Action) || !validCapsuleToken(entry.Origin) ||
 		!validCapsuleText(entry.Note, 2048) || !validCapsuleText(entry.Evidence, 512) ||
 		(entry.OperationID != "" && !validCapsuleToken(entry.OperationID)) {
@@ -112,6 +143,17 @@ func (s *Store) AppendCapsuleHistory(ctx context.Context, id string, entry Capsu
 		if current.Status != entry.PreviousStatus {
 			return ErrCapsuleConflict
 		}
+		if revision != nil {
+			var actual int64
+			err := tx.QueryRowContext(ctx, `SELECT coalesce(max(id),0) FROM capsule_history
+ WHERE capsule_id=? AND new_status IS NOT NULL`, id).Scan(&actual)
+			if err != nil {
+				return ErrStore
+			}
+			if actual != *revision {
+				return ErrCapsuleConflict
+			}
+		}
 		var resolvedAt *int64
 		reason := ""
 		if entry.NewStatus == CapsuleResolved {
@@ -141,11 +183,20 @@ func insertCapsuleHistory(ctx context.Context, tx *sql.Tx, id string, at time.Ti
 }
 
 func (s *Store) CapsuleHistory(ctx context.Context, id string, before int64, limit int) ([]CapsuleHistoryEntry, error) {
-	if !validCapsuleToken(id) || before < 0 || !validCapsuleLimit(limit) {
+	return s.capsuleHistory(ctx, id, before, limit, "AND (?=0 OR id<?) ORDER BY id DESC")
+}
+
+// CapsuleTimeline pages forward from the oldest history entry.
+func (s *Store) CapsuleTimeline(ctx context.Context, id string, after int64, limit int) ([]CapsuleHistoryEntry, error) {
+	return s.capsuleHistory(ctx, id, after, limit, "AND (?=0 OR id>?) ORDER BY id")
+}
+
+func (s *Store) capsuleHistory(ctx context.Context, id string, cursor int64, limit int, order string) ([]CapsuleHistoryEntry, error) {
+	if !validCapsuleToken(id) || cursor < 0 || !validCapsuleLimit(limit) {
 		return nil, ErrInvalidCapsule
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT id,coalesce(previous_status,''),coalesce(new_status,''),action,at,origin,note,coalesce(operation,''),evidence
- FROM capsule_history WHERE capsule_id=? AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?`, id, before, before, limit)
+ FROM capsule_history WHERE capsule_id=? `+order+" LIMIT ?", id, cursor, cursor, limit)
 	if err != nil {
 		return nil, ErrStore
 	}

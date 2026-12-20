@@ -35,6 +35,7 @@ type Settings struct {
 	OpenBrowser                                        func(context.Context, string) error
 	OpenRadar                                          func(context.Context) (Radar, error)
 	RadarEvents                                        func(context.Context, []string) (string, error)
+	Capsules                                           func(context.Context, app.CapsuleRequest) (app.CapsuleResponse, error)
 	RadarSetupError                                    error
 	RadarContextBytes                                  int
 	// ExportProviderCredential is only used to redact the configured provider key.
@@ -136,6 +137,8 @@ type model struct {
 	contextPanel    contextPanel
 	contextFeed     contextFeed
 	radar           radarState
+	capsuleBusy     bool
+	capsulePending  *app.CapsuleRequest
 }
 
 func newModel(ctx context.Context, runtime Runtime, settings Settings, approval *Approval, startupErr error) *model {
@@ -256,6 +259,9 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.waitEvent()
 	case radarEventNotice:
 		m.add("Radar events", string(event))
+		return m, m.waitEvent()
+	case capsuleDone:
+		m.finishCapsule(event)
 		return m, m.waitEvent()
 	case contextChanged:
 		m.refreshContext()

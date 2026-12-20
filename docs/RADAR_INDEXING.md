@@ -385,6 +385,84 @@ pages with `CapsuleRelationships`. Each pair is stored once, even when checked
 from both directions. A comparison failure leaves the capsules and command
 results intact. Radar does not automatically backfill older capsules.
 
+### Manage Bug Capsules
+
+Capsules remain in the local Radar database whether or not the monitor is
+running. You can inspect previously captured evidence with collection turned
+off. Use `radar repos` to find the configured checkout's repository ID.
+
+| Current status | Available actions |
+| --- | --- |
+| `OPEN` | `investigate` → `INVESTIGATING`, `resolve` → `RESOLVED`, `dismiss` → `DISMISSED` |
+| `INVESTIGATING` | `resolve` → `RESOLVED`, `dismiss` → `DISMISSED`, `reopen` → `OPEN` |
+| `RESOLVED` | `reopen` → `OPEN` |
+| `DISMISSED` | `reopen` → `OPEN` |
+
+Only explicit user actions resolve or dismiss a capsule. A recovery candidate
+is a matching passing execution and does not confirm a fix. Recurrence and
+relatedness show similar evidence without establishing a shared root cause.
+State changes append history and leave the original evidence and relationships
+intact. A stale confirmation must be reviewed again after another lifecycle
+change. A repeated same-state action returns an error without writing history.
+
+#### CLI
+
+In PowerShell, copy a capsule ID from the list, then use the same ID for the
+inspection and lifecycle commands.
+
+```powershell
+boba radar capsules --status OPEN --limit 10
+$id = Read-Host 'Capsule ID'
+boba radar capsule $id
+boba radar capsule executions $id
+boba radar capsule relationships $id
+boba radar capsule history $id
+boba radar capsule output $id
+boba radar capsule output $id --stream stderr --full
+boba radar capsule investigate $id --note 'Reproduced the failure locally'
+boba radar capsule resolve $id --note 'Verified the fix with the reproducing test'
+boba radar capsule reopen $id --note 'The failure returned'
+boba radar capsule dismiss $id --note 'The checkout is no longer supported'
+```
+
+Use `--repo <repository-id>` to scope the list. The list sorts by most recent
+update and then by ID. List and inspection results use JSON except for the
+labeled output previews. Use the printed next-page option to continue.
+`capsules` uses `--offset`, `executions` and `relationships` use `--before`,
+and `history` reads oldest-first with `--after`. List offsets may shift if
+capsules are updated between pages. Resolve and dismiss ask for interactive
+confirmation. In scripts, pass `--yes` to confirm that specific action.
+
+Execution rows distinguish the original failure, recovery candidates, and
+other evidence. Relationship rows include both capsule IDs, the reason,
+diagnostic fingerprints, and matching, different, and unknown properties.
+Copy the other capsule ID into `boba radar capsule <id>` to inspect it.
+
+#### TUI
+
+| Slash command | Use |
+| --- | --- |
+| `/radar capsules [--repo ID] [--status STATUS] [--offset N]` | List five capsule summaries at a time |
+| `/radar capsule <id>` | Inspect the capsule and its original execution |
+| `/radar capsule executions <id> [--before N]` | Page through execution evidence |
+| `/radar capsule relationships <id> [--before N]` | Inspect recurrence and relatedness, then follow the displayed capsule command |
+| `/radar capsule history <id> [--after N]` | Read lifecycle history in order |
+| `/radar capsule output <id> [--stream stdout\|stderr] [--offset N]` | Read a bounded output preview |
+| `/radar capsule <investigate\|resolve\|dismiss\|reopen> <id> [--note text]` | Request a lifecycle change. Put the optional note last. |
+| `/radar capsule confirm` or `/radar capsule cancel` | Approve or clear the pending resolve or dismiss request |
+
+The TUI loads capsule data in the background and refreshes the details after a
+lifecycle change. Capsule commands and evidence stay local to the interface.
+
+Capsule output shows only redacted excerpts retained at capture time, at most
+32 KiB per stream. Inspection screens the excerpt again and strips terminal
+control characters. The CLI previews up to 4 KiB per stream by default, and
+the TUI previews up to 1 KiB per stream. Use the displayed byte offset to
+continue, or `--full` in the CLI to display all retained content. Neither
+interface can recover content omitted by capture. Redaction covers known
+secrets and common formats, so avoid printing arbitrary secrets in project
+test or build output.
+
 ### Storage, process control, and findings
 
 The event database lives under your user configuration directory. On Windows
@@ -414,7 +492,7 @@ and history. Stop any pre-v4 monitor with its current executable before
 upgrading the database.
 Capsule storage caps each output stream at 32 KiB and the combined capsule
 payload and row allowance at 8 MiB. The existing SQLite page limit also
-applies. Dedicated capsule commands are not available in this release.
+applies.
 Event rows carry an ID, repository, kind, observation time, source, branch,
 commit, bounded metadata and a unique fingerprint. Repository, event kind,
 timestamp, and commit have indexes. Snapshot changes and their events commit

@@ -11,11 +11,23 @@ const relationshipSelect = `SELECT id,repo,left_capsule,right_capsule,left_opera
 // CapsuleRelationships lists persisted relationships for a checkout, newest
 // row first. Pass the last returned ID as before to fetch the next page.
 func (s *Store) CapsuleRelationships(ctx context.Context, repositoryID string, before int64, limit int) ([]CapsuleRelationship, error) {
+	return s.capsuleRelationships(ctx, repositoryID, "", before, limit)
+}
+
+func (s *Store) CapsuleRelationshipsFor(ctx context.Context, repositoryID, capsuleID string, before int64, limit int) ([]CapsuleRelationship, error) {
+	if !validCapsuleToken(capsuleID) {
+		return nil, ErrInvalidCapsule
+	}
+	return s.capsuleRelationships(ctx, repositoryID, capsuleID, before, limit)
+}
+
+func (s *Store) capsuleRelationships(ctx context.Context, repositoryID, capsuleID string, before int64, limit int) ([]CapsuleRelationship, error) {
 	if !validID(repositoryID) || before < 0 || !validCapsuleLimit(limit) {
 		return nil, ErrInvalidCapsule
 	}
 	rows, err := s.db.QueryContext(ctx, relationshipSelect+`
- WHERE repo=? AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?`, repositoryID, before, before, limit)
+ WHERE repo=? AND (?='' OR left_capsule=? OR right_capsule=?) AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?`,
+		repositoryID, capsuleID, capsuleID, capsuleID, before, before, limit)
 	if err != nil {
 		return nil, ErrStore
 	}
