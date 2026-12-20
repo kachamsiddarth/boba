@@ -17,3 +17,5 @@ phase-8.2-review.zip
 phase-8.2-review.patch
 boba-task-manager/
 boba-test/
+/groq-live-test/
+/retry-acceptance/
