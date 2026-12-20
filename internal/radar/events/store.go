@@ -122,7 +122,7 @@ func openDB(path string, existing bool) (*sql.DB, error) {
 	if runtime.GOOS == "windows" {
 		filename = "/" + filename
 	}
-	uri := url.URL{Scheme: "file", Path: filename, RawQuery: "mode=rw&_txlock=immediate&_pragma=busy_timeout(1500)&_pragma=trusted_schema(OFF)&_pragma=max_page_count(16384)&_pragma=secure_delete(ON)"}
+	uri := url.URL{Scheme: "file", Path: filename, RawQuery: "mode=rw&_txlock=immediate&_pragma=busy_timeout(1500)&_pragma=foreign_keys(ON)&_pragma=trusted_schema(OFF)&_pragma=max_page_count(16384)&_pragma=secure_delete(ON)"}
 	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
 		return nil, ErrStore
@@ -165,13 +165,20 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		if _, err := tx.ExecContext(ctx, schema); err != nil {
 			return err
 		}
+		version = 2
 	case version == 1 && id == 1112490565:
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE monitor ADD COLUMN last_cycle TEXT NOT NULL DEFAULT '{}'; PRAGMA user_version=2"); err != nil {
 			return err
 		}
-	case version == 2 && id == 1112490565:
+		version = 2
+	case (version == 2 || version == 3) && id == 1112490565:
 	default:
 		return ErrStore
+	}
+	if version == 2 {
+		if _, err := tx.ExecContext(ctx, capsuleSchema); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

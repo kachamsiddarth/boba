@@ -346,6 +346,15 @@ migration adds the last-cycle report to the monitor row while preserving
 existing events, snapshots, and findings. When upgrading a running v1
 monitor, stop it with the old executable before starting the upgraded one.
 The database stores events, per-checkout scan snapshots, findings, and monitor controls.
+
+Schema v3 adds storage for Bug Capsules, their linked executions, separate
+stdout and stderr excerpts, Radar event links, and lifecycle history. Stop
+a running pre-v3 monitor with its current executable before upgrading.
+The migration preserves existing Radar records. Event retention clears the
+linked event ID while keeping the fingerprint and capsule evidence.
+Capsule storage caps each output stream at 32 KiB and the combined capsule
+payload and row allowance at 8 MiB. The existing SQLite page limit also
+applies. This storage release has no capsule capture or user commands.
 Event rows carry an ID, repository, kind, observation time, source, branch,
 commit, bounded metadata and a unique fingerprint. Repository, event kind,
 timestamp, and commit have indexes. Snapshot changes and their events commit
