@@ -37,13 +37,25 @@ const (
 	RateLimitTokensPerMinute   RateLimitScope = "tokens_per_minute"
 	RateLimitRequestsPerDay    RateLimitScope = "requests_per_day"
 	RateLimitTokensPerDay      RateLimitScope = "tokens_per_day"
+	RateLimitDailyQuota        RateLimitScope = "daily_quota"
+	RateLimitUsageQuota        RateLimitScope = "usage_quota"
 )
 
+// QuotaExhausted reports scopes that are ineligible for a short retry.
+func (scope RateLimitScope) QuotaExhausted() bool {
+	return scope == RateLimitUsageQuota || scope == RateLimitDailyQuota ||
+		scope == RateLimitRequestsPerDay || scope == RateLimitTokensPerDay
+}
+
 func (e *ProviderError) Error() string {
-	if e.Message == "" {
-		return e.Category.Error()
+	category := e.Category.Error()
+	if e.Category == ErrRateLimited && e.RateLimitScope.QuotaExhausted() {
+		category = "provider quota exceeded"
 	}
-	return e.Category.Error() + ": " + e.Message
+	if e.Message == "" {
+		return category
+	}
+	return category + ": " + e.Message
 }
 
 func (e *ProviderError) Unwrap() error { return e.Category }
