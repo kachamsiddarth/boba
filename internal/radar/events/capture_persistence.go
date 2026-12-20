@@ -21,7 +21,7 @@ func (s *Store) saveFailedCapture(ctx context.Context, kind string, c *commandCa
 		c.options.warning("Radar skipped Bug Capsule capture because no supported nonzero process exit was observed.")
 		return
 	}
-	write, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	write, cancel := c.options.evidenceContext(ctx, 5*time.Second)
 	defer cancel()
 	title := "Go test execution failed"
 	if kind == "BUILD" {
@@ -31,6 +31,9 @@ func (s *Store) saveFailedCapture(ctx context.Context, kind string, c *commandCa
 	if err != nil {
 		c.options.warning("Radar could not save the Bug Capsule.")
 		return
+	}
+	if c.options.OnCapsuleSaved != nil {
+		c.options.OnCapsuleSaved(capsule.ID)
 	}
 
 	var missing []string
@@ -66,7 +69,7 @@ func (s *Store) saveFailedCapture(ctx context.Context, kind string, c *commandCa
 		c.options.warning("Radar saved Bug Capsule " + capsule.ID + ".")
 	}
 	if hasOutput {
-		correlate, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		correlate, cancel := c.options.evidenceContext(ctx, 3*time.Second)
 		defer cancel()
 		if _, err := s.CorrelateCapsule(correlate, capsule.ID); err != nil {
 			c.options.warning("Radar could not save Bug Capsule relationships.")

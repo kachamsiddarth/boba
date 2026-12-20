@@ -227,3 +227,24 @@ func TestProcessLimitsCancellationAndSeparateStreams(t *testing.T) {
 		t.Fatalf("launch: %+v", out)
 	}
 }
+
+func TestRecorderDelayPreservesObservedProcessResult(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, executable, "-test.run=^TestProcessOutputFixture$")
+	cmd.Env = append(os.Environ(), "BOBA_TEST_PROCESS_FIXTURE=loud")
+	r := runner{record: func(ctx context.Context, action, target string, run func(context.Context) error) (string, error) {
+		err := run(ctx)
+		cancel()
+		return "", err
+	}}
+	out := r.captureProcess(ctx, cmd, invocation{"test", "./..."})
+	if out.Status != "failed" || out.ExitCode == nil || *out.ExitCode != 7 ||
+		!strings.Contains(out.Stdout, "out fixture") || !strings.Contains(out.Stderr, "error fixture") {
+		t.Fatalf("late recorder cancellation changed the completed process result: %+v", out)
+	}
+}

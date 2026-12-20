@@ -206,6 +206,12 @@ func TestConfiguredCodingWorkflowOverHTTP(t *testing.T) {
 	if err != nil || len(capsules) != 1 || capsules[0].OriginOperationID != rows[4].Data.Operation {
 		t.Fatalf("Radar failure capsule: %+v, %v", capsules, err)
 	}
+	var toolResult struct {
+		CapsuleID string `json:"radar_capsule_id"`
+	}
+	if err := json.Unmarshal([]byte(observed[5].Content), &toolResult); err != nil || toolResult.CapsuleID != capsules[0].ID {
+		t.Fatalf("failed test tool result did not identify the saved capsule: %v", err)
+	}
 	evidence, err := store.CapsuleExecutions(ctx, capsules[0].ID, 0, 10)
 	if err != nil || len(evidence) != 2 || evidence[0].OperationID != rows[2].Data.Operation || !evidence[0].RecoveryCandidate ||
 		!strings.Contains(string(evidence[0].Provenance), "agent_go") {
@@ -215,5 +221,21 @@ func TestConfiguredCodingWorkflowOverHTTP(t *testing.T) {
 		if !slices.Equal(execution.Arguments, []string{"test", "./pkg/calc/..."}) || execution.WorkingDirectory != "." {
 			t.Fatalf("scoped capsule execution arguments = %q, directory = %q", execution.Arguments, execution.WorkingDirectory)
 		}
+	}
+	var correlation [2]struct {
+		Agent events.AgentExecution `json:"agent"`
+	}
+	for i, execution := range evidence {
+		if err := json.Unmarshal(execution.Provenance, &correlation[i]); err != nil {
+			t.Fatal(err)
+		}
+		if metadata := correlation[i].Agent; metadata.RunID == "" || metadata.Tool != "run_tests" ||
+			len(metadata.CallFingerprint) != 64 || strings.Contains(string(execution.Provenance), `"call_6"`) {
+			t.Fatalf("missing test correlation metadata: %+v", metadata)
+		}
+	}
+	if correlation[0].Agent.RunID != correlation[1].Agent.RunID ||
+		correlation[0].Agent.CallFingerprint == correlation[1].Agent.CallFingerprint {
+		t.Fatal("test invocations were not correlated within the same run")
 	}
 }

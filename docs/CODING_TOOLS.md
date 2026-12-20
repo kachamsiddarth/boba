@@ -110,14 +110,26 @@ Go tests execute project code under your OS account. These controls constrain
 the command Boba launches and do not sandbox the Go toolchain or test code.
 Only approve trusted workspaces and avoid printing secrets in project output.
 Tool results go to the selected model as part of the normal conversation.
-For a checkout configured for Radar event and execution collection, approved
-agent Go tests and builds use the existing process recorder. A failed run
-can create one Bug Capsule, and a matching successful run can add a recovery
-candidate. The agent's Go execution profile stays distinct from interactive
-Radar tests because their environment constraints differ.
-Radar records the scoped command and argument vector. Recovery evidence
-matches the exact target, so a pass in a different package or a different
-test scope does not resolve the original failure.
+When Radar event and execution collection are enabled for the workspace,
+approved `run_tests`, `run_build`, and supported `run_command` presets use
+the existing process recorder in both the CLI and TUI. A positive process
+exit code can create one Bug Capsule. Denied calls, invalid targets, launch
+failures, canceled or timed-out processes, and passes do not create failure
+capsules. The tool reports the capsule ID after Radar saves it. If recording
+fails, Radar logs a safe warning and the agent still receives the command
+outcome and its usual bounded output.
+
+Capture records a local run ID, the tool name, and a fingerprint of the
+call scoped to that run. A TUI `/retry` keeps the same run ID and completed
+tool results. The Radar operation ID links the execution to its events.
+The correlation metadata omits raw provider call IDs and conversation
+content. Use `boba radar capsule ID` or `/radar capsule ID` in the TUI
+to inspect a captured failure.
+
+A later pass can add recovery evidence when its repository, executable,
+working directory, execution profile, and exact arguments match one eligible
+capsule. The target is part of the arguments. The user controls capsule
+resolution.
 
 ## Supporting more project types
 

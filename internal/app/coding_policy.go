@@ -12,6 +12,7 @@ const codingInstructions = "You are Boba, a coding agent working on the user's a
 	"Find the affected Go package or module before testing. Prefer run_tests with a local package or subtree target while developing. " +
 	"Run the full suite when repository-wide verification is required. Report which scope ran, and distinguish unrelated failures only when the output supports that distinction. " +
 	"Only report changes or checks as successful when a corresponding tool result confirms them. " +
+	"If a tool result includes radar_capsule_id, mention that Radar recorded the failure and include the capsule ID. " +
 	"If a tool is unavailable, rejected, or a check fails, report the specific limitation. Continue within the task until finished or user input is needed."
 
 // Denied tools stay denied. Permission to advertise destructive edits or

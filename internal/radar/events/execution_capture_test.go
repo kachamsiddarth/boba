@@ -134,8 +134,38 @@ func TestExecutionCaptureEvidence(t *testing.T) {
 	if len(notices) != 1 || strings.Contains(notices[0], "partial") {
 		t.Fatalf("capture notices: %v", notices)
 	}
-	retry := &commandCapture{execution: e, stdout: streams[0], stderr: streams[1]}
-	s.saveFailedCapture(t.Context(), "TEST", retry, events[1].Fingerprint, events[0].Fingerprint)
+	second, err := Open(t.Context(), s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	saved := make(chan string, 2)
+	done := make(chan struct{}, 2)
+	start := make(chan struct{})
+	for _, store := range []*Store{s, second} {
+		go func() {
+			<-start
+			retry := &commandCapture{execution: e, stdout: streams[0], stderr: streams[1],
+				options: CaptureOptions{OnCapsuleSaved: func(id string) { saved <- id }}}
+			store.saveFailedCapture(t.Context(), "TEST", retry, events[1].Fingerprint, events[0].Fingerprint)
+			done <- struct{}{}
+		}()
+	}
+	close(start)
+	for range 2 {
+		<-done
+	}
+	close(saved)
+	receipts := 0
+	for id := range saved {
+		if id != c.ID {
+			t.Fatalf("replayed capture reported a new capsule %q", id)
+		}
+		receipts++
+	}
+	if receipts != 2 {
+		t.Fatalf("saved receipts = %d, want 2", receipts)
+	}
 	replayed, _ := onlyCapturedCapsule(t, s, repo)
 	if replayed.ID != c.ID {
 		t.Fatal("capture retry created another capsule")

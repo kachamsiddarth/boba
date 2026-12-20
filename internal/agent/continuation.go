@@ -13,6 +13,7 @@ import (
 const retryInstruction = "The previous provider response was invalid. Continue the user's task using any supplied tool results. Do not repeat completed operations. If you need a tool, use an advertised name and arguments that match its schema."
 
 type turnState struct {
+	runID                        string
 	history, active              []llm.Message
 	reference                    string
 	requests, remainingCalls     int

@@ -3,6 +3,7 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -131,6 +132,7 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message, referen
 		history = append([]llm.Message{{Role: llm.RoleSystem, Content: a.systemInstruction}}, history...)
 	}
 	state := &turnState{
+		runID:   rand.Text(),
 		history: history, active: []llm.Message{{Role: llm.RoleUser, Content: message}},
 		reference: reference, remainingCalls: MaxToolCalls, remainingTime: RunTimeout,
 	}
@@ -244,7 +246,7 @@ func (a *Agent) continueTurn(ctx context.Context, state *turnState, turn *[]llm.
 			if err := ctx.Err(); err != nil {
 				return llm.Response{}, err
 			}
-			result, err := a.executor.Execute(ctx, call)
+			result, err := a.executor.Execute(withToolInvocation(ctx, state.runID, call), call)
 			if err != nil {
 				result = recoverableMessage(err)
 				if result == "" {

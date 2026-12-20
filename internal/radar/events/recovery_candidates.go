@@ -12,7 +12,7 @@ import (
 )
 
 func (s *Store) savePassedCapture(ctx context.Context, kind string, capture *commandCapture) {
-	write, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	write, cancel := capture.options.evidenceContext(ctx, 5*time.Second)
 	defer cancel()
 	if err := s.recordRecoveryCandidate(write, kind, capture.execution); err != nil {
 		capture.options.warning("Radar could not save recovery candidate evidence.")

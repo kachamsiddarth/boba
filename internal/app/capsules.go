@@ -47,6 +47,7 @@ type CapsuleDetails struct {
 type CapsuleExecutionView struct {
 	events.CapsuleExecution
 	Role, GitObservation, GoVersion, OS, Architecture string
+	Agent                                             *events.AgentExecution `json:"Agent,omitempty"`
 }
 
 type CapsuleOutputView struct {
@@ -149,7 +150,10 @@ func (s CapsuleService) execution(e events.CapsuleExecution, origin string) Caps
 	case e.Outcome == events.CapsuleExecutionFailed:
 		role = "subsequent failure"
 	}
-	var provenance struct{ OS, Architecture, Git, ExecutableGoVersion string }
+	var provenance struct {
+		OS, Architecture, Git, ExecutableGoVersion string
+		Agent                                      *events.AgentExecution
+	}
 	_ = json.Unmarshal(e.Provenance, &provenance)
 	e.Provenance = nil
 	e.Executable, e.WorkingDirectory = s.display.Text(e.Executable), s.display.Text(e.WorkingDirectory)
@@ -161,8 +165,14 @@ func (s CapsuleService) execution(e events.CapsuleExecution, origin string) Caps
 	default:
 		git = "unknown"
 	}
-	return CapsuleExecutionView{e, role, git, s.display.Text(provenance.ExecutableGoVersion),
-		s.display.Text(provenance.OS), s.display.Text(provenance.Architecture)}
+	if metadata := provenance.Agent; metadata != nil {
+		metadata.RunID = s.display.Text(metadata.RunID)
+		metadata.Tool = s.display.Text(metadata.Tool)
+		metadata.CallFingerprint = s.display.Text(metadata.CallFingerprint)
+	}
+	return CapsuleExecutionView{CapsuleExecution: e, Role: role, GitObservation: git,
+		GoVersion: s.display.Text(provenance.ExecutableGoVersion), OS: s.display.Text(provenance.OS),
+		Architecture: s.display.Text(provenance.Architecture), Agent: provenance.Agent}
 }
 
 func (s CapsuleService) evidence(ctx context.Context, store *events.Store, c events.Capsule, req CapsuleRequest) (CapsuleResponse, error) {

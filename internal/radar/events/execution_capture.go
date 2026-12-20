@@ -27,9 +27,25 @@ import (
 // Credentials are never included in capture metadata.
 type CaptureOptions struct {
 	ExecutionProfile string
+	Agent            *AgentExecution
+	OnCapsuleSaved   func(id string)
 	Warn             func(string)
 	ProviderKeyEnv   string
 	ProviderKey      string
+}
+
+// AgentExecution contains only local correlation metadata, never raw tool IDs.
+type AgentExecution struct {
+	RunID           string `json:"run_id"`
+	Tool            string `json:"tool"`
+	CallFingerprint string `json:"call_fingerprint"`
+}
+
+func (o CaptureOptions) evidenceContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if o.ExecutionProfile != "agent_go" {
+		ctx = context.WithoutCancel(ctx)
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 func (o CaptureOptions) warning(message string) {
@@ -49,7 +65,8 @@ type commandCapture struct {
 
 type executionProvenance struct {
 	OS, Architecture, Git, ExecutableGoVersion string
-	ExecutionProfile                           string `json:",omitempty"`
+	ExecutionProfile                           string          `json:",omitempty"`
+	Agent                                      *AgentExecution `json:"agent,omitempty"`
 }
 
 type streamCapture struct {
@@ -189,10 +206,11 @@ func captureOutcome(ctx context.Context, cmd *exec.Cmd, runErr error) (CapsuleEx
 	return CapsuleExecutionInfrastructure, nil
 }
 
-func (c *commandCapture) run(ctx context.Context, cmd *exec.Cmd) error {
+func (c *commandCapture) run(ctx context.Context, cmd *exec.Cmd, run func() error) error {
 	workingDirectory, err := relativeCaptureDirectory(c.root, cmd.Dir)
 	if err != nil {
-		return cmd.Run()
+		c.options.warning("Radar could not verify the execution working directory. Bug Capsule capture was skipped.")
+		return run()
 	}
 	scrub := newCaptureRedactor(append(os.Environ(), cmd.Environ()...), c.options.ProviderKeyEnv, c.options.ProviderKey)
 	before := observeCaptureGit(ctx, c.root)
@@ -207,7 +225,7 @@ func (c *commandCapture) run(ctx context.Context, cmd *exec.Cmd) error {
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	e := &c.execution
 	e.StartedAt = time.Now().UTC()
-	runErr := cmd.Run()
+	runErr := run()
 	e.FinishedAt = time.Now().UTC()
 	e.Outcome, e.ExitCode = captureOutcome(ctx, cmd, runErr)
 	if e.Outcome != CapsuleExecutionFailed && e.Outcome != CapsuleExecutionPassed {
@@ -236,7 +254,7 @@ func (c *commandCapture) run(ctx context.Context, cmd *exec.Cmd) error {
 	e.Arguments = scrub.arguments(cmd.Args[1:])
 	e.Provenance, _ = json.Marshal(executionProvenance{
 		OS: runtime.GOOS, Architecture: runtime.GOARCH, Git: gitState,
-		ExecutableGoVersion: executableGoVersion, ExecutionProfile: c.options.ExecutionProfile,
+		ExecutableGoVersion: executableGoVersion, ExecutionProfile: c.options.ExecutionProfile, Agent: c.options.Agent,
 	})
 	c.matchable = e.Executable == cmd.Path && e.WorkingDirectory == workingDirectory &&
 		slices.Equal(e.Arguments, cmd.Args[1:])
