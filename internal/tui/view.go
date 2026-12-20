@@ -239,6 +239,8 @@ func (m *model) render() string {
 		hints = "N / Esc deny"
 	case m.customScreen != nil:
 		hints = m.customToolHints()
+	case m.capsuleBusy:
+		hints = "Loading capsule data…"
 	case !m.conversation.atBottom():
 		hints = "↓ More below · Wheel / PgDn scroll · Ctrl+End latest"
 	case m.browsing:

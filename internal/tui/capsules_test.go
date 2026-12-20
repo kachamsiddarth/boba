@@ -9,6 +9,7 @@ import (
 
 	"boba/internal/app"
 	"boba/internal/radar/events"
+	tea "charm.land/bubbletea/v2"
 )
 
 func TestParseCapsuleSlashCommands(t *testing.T) {
@@ -69,17 +70,24 @@ func TestCapsuleTUIWorkerAndConfirmationRefresh(t *testing.T) {
 		RadarEvents: func(context.Context, []string) (string, error) { return "monitor heartbeat", nil },
 	}, NewApproval(time.Second), nil)
 	latest := func() string { return m.entries[len(m.entries)-1].text }
+	assertIdle := func() {
+		t.Helper()
+		if m.capsuleBusy || strings.Contains(m.View().Content, "Loading capsule data") {
+			t.Fatal("loading indicator survived capsule completion")
+		}
+	}
 	submit(m, "/radar capsules --status OPEN")
-	if !m.capsuleBusy || !strings.Contains(latest(), "Loading") {
-		t.Fatalf("loading not visible: %q", latest())
+	if !m.capsuleBusy || len(m.entries) != 0 || !strings.Contains(m.View().Content, "Loading capsule data") {
+		t.Fatal("loading must be visible outside the conversation")
 	}
 	submit(m, "/radar capsule ABC")
-	if !strings.Contains(latest(), "Wait for the current") {
-		t.Fatal(latest())
+	if len(m.entries) != 0 || !strings.Contains(m.View().Content, "Loading capsule data") {
+		t.Fatal("a command while busy changed the loading view")
 	}
 	close(release)
 	radarEvent(t, m)
-	if m.capsuleBusy || !strings.Contains(latest(), "No capsule records") {
+	assertIdle()
+	if len(m.entries) != 1 || !strings.Contains(latest(), "No capsule records") {
 		t.Fatal(latest())
 	}
 	if request := <-requests; request.Action != "list" || request.Status != "OPEN" {
@@ -87,6 +95,7 @@ func TestCapsuleTUIWorkerAndConfirmationRefresh(t *testing.T) {
 	}
 	submit(m, "/radar capsule resolve ABC --note verified locally")
 	radarEvent(t, m)
+	assertIdle()
 	if m.capsulePending == nil || !strings.Contains(latest(), "/radar capsule confirm") {
 		t.Fatalf("confirmation unavailable: %q", latest())
 	}
@@ -96,6 +105,7 @@ func TestCapsuleTUIWorkerAndConfirmationRefresh(t *testing.T) {
 	}
 	submit(m, "/radar capsule confirm")
 	radarEvent(t, m)
+	assertIdle()
 	confirmed := <-requests
 	if m.capsulePending != nil || confirmed.Confirmation == nil || confirmed.ID != "ABC" ||
 		confirmed.Note != first.Note || !strings.Contains(latest(), "refreshed capsule") || !strings.Contains(latest(), "RESOLVED") {
@@ -107,13 +117,88 @@ func TestCapsuleTUIWorkerAndConfirmationRefresh(t *testing.T) {
 	}
 	submit(m, "/radar capsule BAD")
 	radarEvent(t, m)
-	if m.capsuleBusy || latest() != "fixture capsule error" {
+	assertIdle()
+	if latest() != "fixture capsule error" {
 		t.Fatal(latest())
 	}
 	submit(m, "/radar monitor status")
 	radarEvent(t, m)
 	if latest() != "monitor heartbeat" {
 		t.Fatal(latest())
+	}
+	m.worker.Wait()
+}
+
+func TestCapsuleLoadingDoesNotDuplicateListInspectionOrPagination(t *testing.T) {
+	summary := func(id, title string) events.CapsuleSummary {
+		return events.CapsuleSummary{Capsule: events.Capsule{ID: id, Title: title, Status: events.CapsuleOpen}}
+	}
+	first := summary("ABC", "First capsule")
+	next := summary("DEF", "Next capsule")
+	refreshed := summary("ABC", "Updated capsule")
+	forwarded := make(chan app.CapsuleRequest, 1)
+	release := make(chan app.CapsuleResponse)
+	m := newModel(t.Context(), nil, Settings{
+		Capsules: func(ctx context.Context, req app.CapsuleRequest) (app.CapsuleResponse, error) {
+			select {
+			case forwarded <- req:
+			case <-ctx.Done():
+				return app.CapsuleResponse{}, ctx.Err()
+			}
+			select {
+			case response := <-release:
+				return response, nil
+			case <-ctx.Done():
+				return app.CapsuleResponse{}, ctx.Err()
+			}
+		},
+	}, NewApproval(time.Second), nil)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 50})
+
+	for index, step := range []struct {
+		command, action, contents string
+		offset                    int
+		response                  app.CapsuleResponse
+	}{
+		{"/radar capsules --status OPEN", "list", "More: /radar capsules --offset 5 --status OPEN", 0,
+			app.CapsuleResponse{Summaries: []events.CapsuleSummary{first}, Next: 5}},
+		{"/radar capsule ABC", "detail", "Repository checkout", 0,
+			app.CapsuleResponse{Details: &app.CapsuleDetails{CapsuleSummary: first}}},
+		{"/radar capsules --offset 5 --status OPEN", "list", "Next capsule", 5,
+			app.CapsuleResponse{Summaries: []events.CapsuleSummary{next}}},
+		{"/radar capsules --status OPEN", "list", "Updated capsule", 0,
+			app.CapsuleResponse{Summaries: []events.CapsuleSummary{refreshed}}},
+	} {
+		if step.action == "detail" {
+			step.response.Details.RepositoryID = "checkout"
+		}
+		submit(m, step.command)
+		loading := m.View().Content
+		if !m.capsuleBusy || strings.Count(loading, "Loading capsule data") != 1 ||
+			strings.Count(loading, "Bug Capsules") != index || len(m.entries) != index {
+			t.Fatalf("%s created a duplicate section or failed to show loading", step.command)
+		}
+		select {
+		case request := <-forwarded:
+			if request.Action != step.action || request.Offset != step.offset ||
+				(step.action == "detail" && request.ID != "ABC") {
+				t.Fatalf("unexpected request: %+v", request)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("capsule request was not forwarded")
+		}
+		select {
+		case release <- step.response:
+		case <-time.After(3 * time.Second):
+			t.Fatal("capsule worker stopped before receiving the response")
+		}
+		radarEvent(t, m)
+		loaded := m.View().Content
+		if m.capsuleBusy || strings.Contains(loaded, "Loading capsule data") ||
+			strings.Count(loaded, "Bug Capsules") != index+1 ||
+			len(m.entries) != index+1 || !strings.Contains(loaded, step.contents) {
+			t.Fatalf("%s did not render exactly one new result section", step.command)
+		}
 	}
 	m.worker.Wait()
 }

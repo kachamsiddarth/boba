@@ -451,8 +451,10 @@ Copy the other capsule ID into `boba radar capsule <id>` to inspect it.
 | `/radar capsule <investigate\|resolve\|dismiss\|reopen> <id> [--note text]` | Request a lifecycle change. Put the optional note last. |
 | `/radar capsule confirm` or `/radar capsule cancel` | Approve or clear the pending resolve or dismiss request |
 
-The TUI loads capsule data in the background and refreshes the details after a
-lifecycle change. Capsule commands and evidence stay local to the interface.
+The TUI shows a loading indicator in the footer while fetching capsule data
+in the background. Each completed request adds one result or error to the
+conversation. A confirmed lifecycle change refreshes the details. Capsule
+commands and evidence stay local to the interface.
 
 Capsule output shows only redacted excerpts retained at capture time, at most
 32 KiB per stream. Inspection screens the excerpt again and strips terminal

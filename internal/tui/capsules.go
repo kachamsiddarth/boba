@@ -102,7 +102,6 @@ func (m *model) runCapsule(args []string) tea.Cmd {
 		return nil
 	}
 	if m.capsuleBusy {
-		m.add("Bug Capsules", "Wait for the current capsule operation.")
 		return nil
 	}
 	switch req.Action {
@@ -118,7 +117,6 @@ func (m *model) runCapsule(args []string) tea.Cmd {
 		req = *m.capsulePending
 	}
 	m.capsulePending, m.capsuleBusy = nil, true
-	m.add("Bug Capsules", "Loading capsule data…")
 	parent, channel, run := m.ctx, m.approval.events, m.settings.Capsules
 	m.worker.Go(func() {
 		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
