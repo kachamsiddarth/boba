@@ -126,24 +126,24 @@ func (m *model) renderContext() string {
 	rows := m.contextRows()
 	height := m.contextBodyHeight()
 	start := min(m.contextPanel.offset, max(0, len(rows)-height))
-	frame := []string{m.paint(blue.Bold(true).Render(heading), surfaceColor)}
+	frame := []string{m.paint(rose.Bold(true).Render(heading))}
 	for i := 0; i < height; i++ {
 		row := ""
 		if start+i < len(rows) {
 			row = rows[start+i]
 		}
-		frame = append(frame, m.paint(row, backgroundColor))
+		frame = append(frame, m.paint(row))
 	}
 	for _, hint := range m.contextHints() {
-		frame = append(frame, m.paint(hint, surfaceColor))
+		frame = append(frame, m.paint(hint))
 	}
-	return strings.Join(frame[:min(len(frame), m.height)], "\n")
+	return m.finishFrame(frame)
 }
 
 func (m *model) contextRows() []string {
 	var rows []string
 	add := func(line string) { rows = append(rows, strings.Split(ansi.Wrap(line, m.contentWidth(), ""), "\n")...) }
-	heading := func(line string) { add(blue.Bold(true).Render(line)) }
+	heading := func(line string) { add(rose.Bold(true).Render(line)) }
 	panel := m.contextPanel
 	add("Model: " + singleLine(available(m.settings.Model)))
 	add("Provider: " + singleLine(available(m.settings.Provider)))
@@ -230,7 +230,7 @@ func (m *model) contextRows() []string {
 	} {
 		add(item.label + " · " + tokenCount(item.cost) + " tokens")
 		share := float64(item.cost) / float64(max(1, snapshot.Estimated))
-		add(contextBar(min(28, m.contentWidth()), share, blue))
+		add(contextBar(min(28, m.contentWidth()), share, rose))
 	}
 	add("Retrieved knowledge · not identified separately")
 	return rows

@@ -18,6 +18,7 @@ import (
 	"boba/internal/customtools"
 	"boba/internal/llm"
 	"boba/internal/permissions"
+	"boba/internal/radar/events"
 	"boba/internal/tools"
 
 	tea "charm.land/bubbletea/v2"
@@ -33,6 +34,7 @@ const (
 type Settings struct {
 	Model, Provider, Workspace, Timeout, LogLevel      string
 	ContextEnabled                                     bool
+	ASCII                                              bool
 	ContextWindowTokens, ContextBudget, ContextReserve int
 	OpenBrowser                                        func(context.Context, string) error
 	OpenRadar                                          func(context.Context) (Radar, error)
@@ -149,6 +151,12 @@ type model struct {
 	radar            radarState
 	capsuleBusy      bool
 	capsulePending   *app.CapsuleRequest
+	mouseReporting   bool
+	recall           promptRecall
+	promptSearch     *promptSearch
+	animation        loadingAnimation
+	toolRequestedAt  time.Time
+	toolCommand      string
 }
 
 func newModel(ctx context.Context, runtime Runtime, settings Settings, approval *Approval, startupErr error) *model {
@@ -241,7 +249,9 @@ func (m *model) start(message string) {
 		m.radar.shareNext, m.radar.sharing = false, share != nil
 	}
 	m.submitted = string(m.input)
+	m.rememberPrompt(message)
 	m.input, m.cursor = nil, 0
+	m.conversation.bottom()
 	m.add("You", message)
 	m.shownToolResults = 0
 	history := m.history
@@ -252,7 +262,7 @@ func (m *model) start(message string) {
 
 func (m *model) runTurn(run func(context.Context) (llm.Response, []llm.Message, error)) {
 	ctx, cancel := context.WithCancel(m.ctx)
-	m.cancelTurn, m.activity = cancel, "Waiting for provider"
+	m.cancelTurn, m.activity = cancel, "Boba is thinking…"
 	m.worker.Go(func() {
 		defer cancel()
 		ctx := contextusage.WithObserver(ctx, m.contextFeed.record)
@@ -308,7 +318,7 @@ func (m *model) retryTurn() {
 	m.activity = "Continuing agent task"
 }
 
-func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
+func (m *model) update(event tea.Msg) (tea.Model, tea.Cmd) {
 	switch event := event.(type) {
 	case radarProgress:
 		m.radar.progress = event.progress
@@ -366,7 +376,9 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 			m.scrollContext(0)
 		}
 	case tea.MouseMsg:
-		m.mouse(event)
+		if m.mouseReporting {
+			m.mouse(event)
+		}
 	case tea.KeyPressMsg:
 		return m, m.key(event)
 	case tea.PasteMsg:
@@ -385,13 +397,16 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.waitEvent()
 	case toolStarted:
 		m.pending = nil
-		m.activity = "Tool requested: " + cleanText(string(event))
-		m.add("Tool", m.activity)
+		m.toolRequestedAt, m.toolCommand = time.Now(), ""
+		name := singleLine(events.NewCapsuleDisplay("", m.settings.ExportProviderCredential).Text(string(event)))
+		m.activity = "Tool requested: " + name
+		m.add("Tool", toolTitle(name)+"\n"+m.activity)
 		return m, m.waitEvent()
 	case toolResultReceived:
 		m.shownToolResults++
 		m.activity = "Continuing agent task"
 		m.addToolResult(llm.Message(event))
+		m.toolRequestedAt, m.toolCommand = time.Time{}, ""
 		return m, m.waitEvent()
 	case providerRetry:
 		m.activity = "Waiting before retry"
@@ -399,6 +414,7 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.waitEvent()
 	case turnDone:
 		m.cancelTurn, m.pending, m.activity = nil, nil, ""
+		m.toolRequestedAt, m.toolCommand = time.Time{}, ""
 		m.radar.sharing = false
 		if event.err != nil {
 			var paused *agent.PausedTurn
@@ -420,7 +436,11 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 				m.input = []rune(m.submitted)
 				m.cursor = len(m.input)
 			}
-			m.add("Error", event.err.Error())
+			label := "Error"
+			if errors.Is(event.err, context.Canceled) || errors.Is(event.err, llm.ErrCanceled) {
+				label = "Canceled"
+			}
+			m.add(label, event.err.Error())
 		} else {
 			m.history = append(m.history, event.turn...)
 			m.turns++
@@ -449,11 +469,13 @@ func (m *model) Update(event tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) addToolResult(message llm.Message) {
+	display := events.NewCapsuleDisplay("", m.settings.ExportProviderCredential)
+	message.ToolName = singleLine(display.Text(message.ToolName))
 	if text, ok := strings.CutPrefix(message.Content, "Tool error: "); ok {
-		m.add("Tool error", message.ToolName+": "+text)
+		m.add("Tool error", message.ToolName+" · "+display.Text(text))
 		return
 	}
-	label, body := "Tool result", message.ToolName+": "+message.Content
+	label, body := "Tool result", message.ToolName+"\n"+display.Text(message.Content)
 	switch message.ToolName {
 	case "write_file", "edit_file", "create_directory", "run_tests", "run_build", "run_command":
 		var result struct {
@@ -465,27 +487,70 @@ func (m *model) addToolResult(message llm.Message) {
 			if result.Status != "ok" && result.Status != "passed" {
 				label = "Tool error"
 			}
-			body = message.ToolName + " · " + result.Status
-			if result.Path != "" {
-				body += " · " + result.Path
+			if result.Status == "canceled" {
+				label = "Tool interrupted"
 			}
+			body = message.ToolName + " · " + toolOutcome(message.ToolName, result.Status, m.toolCommand)
 			if result.ExitCode != nil {
 				body += fmt.Sprintf(" · exit %d", *result.ExitCode)
 			}
+			if result.Path != "" {
+				body += "\nPath     " + display.Text(result.Path)
+			}
+			if target, ok := strings.CutPrefix(m.toolCommand, "go test "); ok {
+				body += "\nTarget   " + display.Text(target)
+			} else if m.toolCommand != "" {
+				body += "\nCommand  " + display.Text(m.toolCommand)
+			}
+			if !m.toolRequestedAt.IsZero() {
+				body += "\nElapsed  " + time.Since(m.toolRequestedAt).Round(time.Millisecond).String()
+			}
 			if result.RadarCapsuleID != "" {
-				body += "\nRadar recorded Bug Capsule " + result.RadarCapsuleID + "."
+				body += "\nRadar recorded Bug Capsule " + display.Text(result.RadarCapsuleID) + "."
 			}
 			if result.Message != "" {
-				body += "\n" + result.Message
+				body += "\n" + display.Text(result.Message)
 			}
 			for _, output := range []struct{ label, text string }{{"stdout", result.Stdout}, {"stderr", result.Stderr}} {
 				if output.text != "" {
-					body += "\n" + output.label + "\n" + toolPreview(output.text, 800)
+					body += "\n\n─ " + output.label + " ─\n" + toolPreview(display.Text(output.text), 800)
 				}
 			}
 		}
 	}
 	m.add(label, toolPreview(body, 2400))
+}
+
+func toolOutcome(tool, status, command string) string {
+	switch status {
+	case "passed", "failed":
+		subject := "Command"
+		switch {
+		case tool == "run_tests" || strings.HasPrefix(command, "go test "):
+			subject = "Tests"
+		case tool == "run_build" || strings.HasPrefix(command, "go build "):
+			subject = "Build"
+		}
+		return subject + " " + status
+	case "ok":
+		switch tool {
+		case "write_file":
+			return "File created"
+		case "edit_file":
+			return "File updated"
+		case "create_directory":
+			return "Directory created"
+		}
+		return "Completed"
+	case "launch_failed":
+		return "Launch failed"
+	case "timed_out":
+		return "Timed out"
+	case "canceled":
+		return "Canceled"
+	default:
+		return "Status unavailable"
+	}
 }
 
 func toolPreview(text string, limit int) string {
@@ -547,7 +612,20 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			prompt.reply <- decision
 			m.pending = nil
 			if decision == permissions.Approved {
-				m.activity = "Running " + cleanText(prompt.request.Tool)
+				name := singleLine(prompt.request.Tool)
+				m.activity = "Running " + name
+				m.toolRequestedAt = time.Now()
+				for _, detail := range prompt.request.Preview.Details {
+					if detail.Label == "Command" {
+						m.toolCommand = detail.Value
+						break
+					}
+				}
+				body := toolTitle(name) + "\nRunning after approval"
+				if m.toolCommand != "" {
+					body += "\nCommand  " + m.toolCommand
+				}
+				m.add("Tool", body)
 			} else {
 				m.activity = "Approval rejected"
 			}
@@ -558,13 +636,31 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 		m.contextKey(key)
 		return nil
 	}
+	if m.promptSearch != nil {
+		m.searchPromptKey(key)
+		return nil
+	}
 	switch stroke {
-	case "pgup":
-		m.browsing = true
-		m.conversation.move(-m.conversation.height)
-	case "pgdown":
-		m.conversation.move(m.conversation.height)
+	case "pgup", "pgdown", "alt+pgup", "alt+pgdown":
+		delta := -1
+		if strings.HasSuffix(stroke, "pgdown") {
+			delta = 1
+		}
+		m.conversation.move(delta * m.conversation.height)
 		m.browsing = !m.conversation.atBottom()
+	case "ctrl+p", "ctrl+n":
+		if !m.browsing && m.toolWizard == nil {
+			if stroke == "ctrl+p" {
+				m.recallPrompt(-1)
+			} else {
+				m.recallPrompt(1)
+			}
+		}
+	case "ctrl+r":
+		if !m.browsing && m.toolWizard == nil {
+			m.promptSearch = &promptSearch{input: string(m.input), cursor: m.cursor}
+			m.input, m.cursor = nil, 0
+		}
 	case "ctrl+home":
 		m.browsing = true
 		m.conversation.top = 0
@@ -606,8 +702,8 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			}
 		} else if m.browsing {
 			m.conversation.move(delta)
-		} else {
-			m.moveInputLine(delta)
+		} else if !m.moveInputLine(delta) && m.toolWizard == nil {
+			m.recallPrompt(delta)
 		}
 	case "shift+enter", "ctrl+j", "alt+enter":
 		m.browsing = false
@@ -633,7 +729,8 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			m.browsing = false
 			break
 		}
-		message := strings.TrimSpace(string(m.input))
+		raw := string(m.input)
+		message := strings.TrimSpace(raw)
 		if len(m.suggestionRows()) != 0 {
 			if command := m.suggestedCommand(); command != "" {
 				message = command
@@ -647,6 +744,11 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 		if isRadarCommand(message) {
 			m.input, m.cursor = nil, 0
 			m.resetSelection()
+			if strings.TrimSpace(raw) != message {
+				raw = message
+			}
+			m.conversation.bottom()
+			m.add("You", raw)
 			return m.slash(message)
 		}
 		if strings.HasPrefix(message, "/") && !strings.Contains(message, "\n") {
@@ -668,7 +770,7 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 		case m.turns >= maxTurns:
 			m.add("Warning", "Conversation limit reached. Use /clear to start again.")
 		default:
-			m.start(message)
+			m.start(raw)
 		}
 	case "backspace":
 		if m.cursor > 0 {
@@ -728,10 +830,10 @@ func available(value string) string {
 
 func (m *model) status() string {
 	switch {
-	case m.runtime == nil:
-		return "Unavailable"
 	case m.activity != "":
 		return m.activity
+	case m.githubCancel != nil:
+		return "Working with GitHub"
 	case m.radar.job == "index":
 		if m.radar.stopping != "" {
 			return "Radar stopping"
@@ -740,6 +842,10 @@ func (m *model) status() string {
 			return fmt.Sprintf("Radar · %d indexed · %d/%d chunks", p.FilesIndexed, p.FileChunksDone, p.FileChunksTotal)
 		}
 		return fmt.Sprintf("Radar · %d indexed", m.radar.progress.FilesIndexed)
+	case m.radar.cancel != nil:
+		return "Working with Radar"
+	case m.runtime == nil:
+		return "Unavailable"
 	default:
 		return "Ready"
 	}
@@ -749,8 +855,14 @@ func (m *model) slash(command string) tea.Cmd {
 	if isRadarCommand(command) {
 		return m.runRadar(command)
 	}
-	if fields := strings.Fields(command); len(fields) > 0 && strings.EqualFold(fields[0], "/github") {
-		return m.runGitHub(fields[1:])
+	if fields := strings.Fields(command); len(fields) > 0 {
+		switch strings.ToLower(fields[0]) {
+		case "/github":
+			return m.runGitHub(fields[1:])
+		case "/mouse":
+			m.setMouseMode(fields[1:])
+			return nil
+		}
 	}
 	if strings.HasPrefix(strings.ToLower(command), "/tools ") {
 		args, err := customtools.SplitArguments(command[len("/tools "):])
@@ -770,7 +882,8 @@ func (m *model) slash(command string) tea.Cmd {
 	case "/custom-tool":
 		m.openCustomTools()
 	case "/help":
-		m.add("Help", strings.Join(slashCommands, "  ")+"\nEnter sends · Shift+Enter adds a line (Ctrl+J or Alt+Enter also work)\nMouse wheel or PgUp/PgDn scroll · click or drag the scrollbar · Ctrl+Home/End jump\nType / and use ↑/↓ to select a command · Enter runs it · Esc dismisses\nTab switches focus · Ctrl+L redraws · Ctrl+C cancels or exits")
+		m.showReference("Help", referenceText("Enter sends · Shift+Enter adds a line · ↑/↓ recall at editor boundaries\nCtrl+P/N recall · Ctrl+R searches · PgUp/PgDn scroll · Tab switches focus\nType / for suggestions · Esc dismisses · Ctrl+C cancels or exits",
+			"/mouse off", shellReference))
 	case "/model":
 		m.add("Model", available(m.settings.Model))
 	case "/tools":
@@ -831,6 +944,7 @@ func (m *model) slash(command string) tea.Cmd {
 		} else {
 			m.pausedTurn, m.activity, m.shownToolResults = nil, "", 0
 			m.history, m.entries, m.turns = nil, nil, 0
+			m.recall = promptRecall{}
 			m.radar.shareNext = false
 			m.contextPanel = contextPanel{}
 			m.contextFeed.clear()

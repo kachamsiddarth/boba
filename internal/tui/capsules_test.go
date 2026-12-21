@@ -77,17 +77,17 @@ func TestCapsuleTUIWorkerAndConfirmationRefresh(t *testing.T) {
 		}
 	}
 	submit(m, "/radar capsules --status OPEN")
-	if !m.capsuleBusy || len(m.entries) != 0 || !strings.Contains(m.View().Content, "Loading capsule data") {
+	if !m.capsuleBusy || len(m.entries) != 1 || !strings.Contains(m.View().Content, "Loading capsule data") {
 		t.Fatal("loading must be visible outside the conversation")
 	}
 	submit(m, "/radar capsule ABC")
-	if len(m.entries) != 0 || !strings.Contains(m.View().Content, "Loading capsule data") {
+	if len(m.entries) != 2 || !strings.Contains(m.View().Content, "Loading capsule data") {
 		t.Fatal("a command while busy changed the loading view")
 	}
 	close(release)
 	radarEvent(t, m)
 	assertIdle()
-	if len(m.entries) != 1 || !strings.Contains(latest(), "No capsule records") {
+	if len(m.entries) != 3 || !strings.Contains(latest(), "No capsule records") {
 		t.Fatal(latest())
 	}
 	if request := <-requests; request.Action != "list" || request.Status != "OPEN" {
@@ -153,7 +153,7 @@ func TestCapsuleLoadingDoesNotDuplicateListInspectionOrPagination(t *testing.T) 
 			}
 		},
 	}, NewApproval(time.Second), nil)
-	m.Update(tea.WindowSizeMsg{Width: 120, Height: 50})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 80})
 
 	for index, step := range []struct {
 		command, action, contents string
@@ -175,7 +175,8 @@ func TestCapsuleLoadingDoesNotDuplicateListInspectionOrPagination(t *testing.T) 
 		submit(m, step.command)
 		loading := m.View().Content
 		if !m.capsuleBusy || strings.Count(loading, "Loading capsule data") != 1 ||
-			strings.Count(loading, "Bug Capsules") != index || len(m.entries) != index {
+			strings.Count(loading, "Bug Capsules") != index || len(m.entries) != 2*index+1 ||
+			m.entries[2*index] != (entry{"You", step.command}) {
 			t.Fatalf("%s created a duplicate section or failed to show loading", step.command)
 		}
 		select {
@@ -196,7 +197,7 @@ func TestCapsuleLoadingDoesNotDuplicateListInspectionOrPagination(t *testing.T) 
 		loaded := m.View().Content
 		if m.capsuleBusy || strings.Contains(loaded, "Loading capsule data") ||
 			strings.Count(loaded, "Bug Capsules") != index+1 ||
-			len(m.entries) != index+1 || !strings.Contains(loaded, step.contents) {
+			len(m.entries) != 2*(index+1) || !strings.Contains(loaded, step.contents) {
 			t.Fatalf("%s did not render exactly one new result section", step.command)
 		}
 	}

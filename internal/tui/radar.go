@@ -28,16 +28,6 @@ type Radar interface {
 	SetPreference(context.Context, string, sidecar.Candidate) error
 }
 
-const radarHelp = "/radar status · /radar repos · /radar register <repository-id>\n" +
-	"/radar search <query> · /radar inspect <id> · /radar pins [offset]\n" +
-	"/radar pin <id> · /radar unpin <id> · /radar dismiss <id>\n" +
-	"/radar refresh · /radar pause · /radar resume · /radar cancel\n" +
-	"/radar share   Share pins with the model on the next chat turn\n" +
-	"/radar events [repository-id|all] [before-id] · /radar findings [state] [after-id]\n" +
-	"/radar finding <id> · /radar resolve <id> · /radar dismiss-finding <id>\n" +
-	"/radar monitor <repos|start|stop|status|health|pause|resume|git-on|git-off|execution-on|execution-off>\n" +
-	capsuleHelp
-
 type radarState struct {
 	service              Radar
 	cancel               context.CancelFunc
@@ -97,12 +87,12 @@ func (m *model) runRadar(command string) tea.Cmd {
 	switch action {
 	case "help", "status", "repos", "refresh", "pause", "resume", "cancel", "share":
 		if len(args) > 1 {
-			m.add("Radar", radarHelp)
+			m.showRadarHelp()
 			return nil
 		}
 	case "register", "inspect", "pin", "unpin", "dismiss":
 		if len(args) != 2 {
-			m.add("Radar", radarHelp)
+			m.showRadarHelp()
 			return nil
 		}
 	case "search":
@@ -120,11 +110,11 @@ func (m *model) runRadar(command string) tea.Cmd {
 			return nil
 		}
 	default:
-		m.add("Radar", radarHelp)
+		m.showRadarHelp()
 		return nil
 	}
 	if action == "help" {
-		m.add("Radar", radarHelp+"\nRadar is local. Start TUI with --radar-root to opt in.")
+		m.showRadarHelp()
 		return nil
 	}
 	if m.settings.OpenRadar == nil {
@@ -244,14 +234,14 @@ func (m *model) runRadarEvents(args []string) tea.Cmd {
 		return nil
 	}
 	if len(args) == 0 {
-		m.add("Radar events", radarHelp)
+		m.showRadarHelp()
 		return nil
 	}
 	// Restrict the shared command surface to local event/monitor operations.
 	switch args[0] {
 	case "repos", "start", "stop", "status", "health", "pause", "resume", "git-on", "git-off", "execution-on", "execution-off", "events", "findings", "finding", "resolve", "dismiss":
 	default:
-		m.add("Radar events", radarHelp)
+		m.showRadarHelp()
 		return nil
 	}
 	run := m.settings.RadarEvents

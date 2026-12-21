@@ -93,7 +93,8 @@ func TestConversationUsesApplicationRuntime(t *testing.T) {
 				t.Fatal("missing progress")
 			}
 			m.Update(nextEvent(t, m))
-			if !strings.Contains(m.View().Content, `Expression: "25+75"`) {
+			preview := ansi.Strip(m.View().Content)
+			if !strings.Contains(preview, "EXPRESSION") || !strings.Contains(preview, "25+75") {
 				t.Fatal("missing trusted preview")
 			}
 			m.Update(tea.PasteMsg{Content: "y"})
@@ -105,16 +106,16 @@ func TestConversationUsesApplicationRuntime(t *testing.T) {
 				answer = "y"
 			}
 			m.key(tea.KeyPressMsg{Text: answer})
-			resultLabel := "Tool result"
+			resultLabel, resultText := "✓ calculator", "100"
 			if !approve {
-				resultLabel = "Tool error"
+				resultLabel, resultText = "✕ calculator", "approval was not granted"
 			}
 			completed := nextEvent(t, m)
 			if _, ok := completed.(toolResultReceived); !ok {
 				t.Fatalf("first event after approval was %T, want the completed tool result", completed)
 			}
 			m.Update(completed)
-			if !strings.Contains(m.View().Content, resultLabel) {
+			if view := ansi.Strip(m.View().Content); !strings.Contains(view, resultLabel) || !strings.Contains(view, resultText) {
 				t.Fatalf("missing live %s", resultLabel)
 			}
 			m.Update(nextEvent(t, m))
@@ -126,6 +127,11 @@ func TestConversationUsesApplicationRuntime(t *testing.T) {
 			if !strings.Contains(ansi.Strip(m.View().Content), "Second answer") || requests.Load() != 3 {
 				t.Fatal("follow-up failed")
 			}
+			m.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+			if string(m.input) != "Follow up" || requests.Load() != 3 {
+				t.Fatal("prompt navigation did not recall the actual submitted turn")
+			}
+			m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 			m.slash("/clear")
 			if len(m.history) != 0 || len(m.entries) != 0 {
 				t.Fatal("/clear kept the conversation")

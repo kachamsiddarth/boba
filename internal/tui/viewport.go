@@ -66,7 +66,7 @@ func (m *model) reflow() {
 	width := max(1, m.contentWidth()-2)
 	next := viewport{width: width}
 	style := styles.DarkStyleConfig
-	accent, body, surface, border := accentColor, textColor, surfaceColor, borderColor
+	accent, body, border := accentColor, textColor, separatorColor
 	style.Document.Color = &body
 	style.H1.Color, style.H1.BackgroundColor = &accent, nil
 	style.Heading.Color, style.H6.Color = &accent, &accent
@@ -74,8 +74,8 @@ func (m *model) reflow() {
 	style.Link.Color, style.LinkText.Color, style.Image.Color = &accent, &accent, &accent
 	style.ImageText.Color = &body
 	style.HorizontalRule.Color, style.Table.Color = &border, &body
-	style.Code.Color, style.Code.BackgroundColor = &accent, &surface
-	style.CodeBlock.Color, style.CodeBlock.BackgroundColor = &body, &surface
+	style.Code.Color, style.Code.BackgroundColor = &accent, nil
+	style.CodeBlock.Color, style.CodeBlock.BackgroundColor = &body, nil
 	style.CodeBlock.Chroma, style.CodeBlock.Theme = nil, ""
 	next.markdown, _ = glamour.NewTermRenderer(glamour.WithStyles(style),
 		glamour.WithWordWrap(max(32, width-2)), glamour.WithTableWrap(true))
@@ -100,31 +100,51 @@ func (v *viewport) append(item entry) {
 	}
 	style := textStyle
 	label := item.label
+	body := item.text
 	switch item.label {
-	case "Tool", "Warning":
+	case "You":
+		style = rose
+	case "Warning", "Canceled":
 		style = yellow
-		if item.label == "Tool" {
-			label = "◌  Tool"
-		}
+	case "Tool", "Tool interrupted":
+		style, label = yellow, "◇"
 	case "Error", "Tool error":
 		style = red
 		if item.label == "Tool error" {
-			label = "×  Tool error"
+			label = "✕"
 		}
 	case "Boba":
-		style = blue
+		style = rose
 	case "Tool result":
-		style = green
-		label = "✓  Tool result"
+		style, label = green, "✓"
+	case "Bug Capsules", "Radar", "Radar events", "Help", "Radar help", "Capsule help", "GitHub help":
+		style = rose
 	}
-	v.rows = append(v.rows, style.Bold(true).Render(label))
-	body := item.text
+	if item.label == "Tool" || item.label == "Tool result" || item.label == "Tool error" || item.label == "Tool interrupted" {
+		summary, details, _ := strings.Cut(body, "\n")
+		body = style.Bold(true).Render(label + " " + summary)
+		if details != "" {
+			body += "\n  " + strings.ReplaceAll(details, "\n", "\n  ")
+		}
+	} else {
+		v.rows = append(v.rows, style.Bold(true).Render(label))
+	}
 	if item.label == "Boba" && v.markdown != nil {
 		if rendered, err := v.markdown.Render(body); err == nil {
 			body = strings.Trim(onlyTextAndSGR(rendered), "\n")
 		}
 	}
 	for _, line := range strings.Split(body, "\n") {
+		if item.label == "Help" || strings.HasSuffix(item.label, " help") {
+			v.appendReferenceLine(line)
+			continue
+		}
+		if item.label == "Bug Capsules" {
+			switch line {
+			case "ID", "Original failure", "Recovery and relationships", "Executable", "Arguments (ordered)":
+				line = rose.Bold(true).Render(line)
+			}
+		}
 		plain := strings.TrimRight(ansi.Strip(line), " ")
 		if lipgloss.Width(plain) > v.width {
 			// Reflow oversized table and code rows without dropping text.
@@ -133,6 +153,22 @@ func (v *viewport) append(item entry) {
 			line = ansi.Truncate(line, lipgloss.Width(plain), "")
 		}
 		v.rows = append(v.rows, strings.Split(line, "\n")...)
+	}
+}
+
+func (v *viewport) appendReferenceLine(line string) {
+	style, indent := textStyle, ""
+	switch {
+	case strings.HasPrefix(line, "    "):
+		style, indent = muted, "    "
+	case strings.HasPrefix(line, "  "):
+		style, indent = rose.Bold(true), "  "
+	case line != "" && (line == strings.ToUpper(line) || line == "Example"):
+		style = rose.Bold(true)
+	}
+	indent = indent[:min(len(indent), v.width/3)]
+	for _, row := range strings.Split(ansi.Wrap(strings.TrimSpace(line), max(1, v.width-len(indent)), ""), "\n") {
+		v.rows = append(v.rows, indent+style.Render(row))
 	}
 }
 

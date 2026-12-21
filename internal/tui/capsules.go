@@ -13,14 +13,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-const capsuleHelp = "/radar capsules [--repo ID] [--status STATUS] [--offset N]\n" +
-	"/radar capsule <id>\n" +
-	"/radar capsule <executions|relationships|history|output> <id>\n" +
-	"/radar capsule <investigate|resolve|dismiss|reopen> <id> [--note text]\n" +
-	"/radar capsule confirm · /radar capsule cancel"
-
 func parseCapsuleCommand(args []string) (app.CapsuleRequest, error) {
-	bad := errors.New(capsuleHelp)
+	bad := errors.New("invalid Bug Capsule command")
 	req := app.CapsuleRequest{Limit: 5, OutputBytes: 1024}
 	if len(args) == 0 {
 		return req, bad
@@ -94,7 +88,8 @@ type capsuleDone struct {
 func (m *model) runCapsule(args []string) tea.Cmd {
 	req, err := parseCapsuleCommand(args)
 	if err != nil {
-		m.add("Bug Capsules", err.Error())
+		m.showReference("Capsule help", referenceText("Check the capsule command and its arguments.",
+			"/radar capsules --status OPEN", capsuleReference))
 		return nil
 	}
 	if m.settings.Capsules == nil {
@@ -157,22 +152,23 @@ func formatCapsule(req app.CapsuleRequest, result app.CapsuleResponse) string {
 		}
 	}
 	if detail := result.Details; detail != nil {
-		fmt.Fprintf(&out, "%s · %s · %s\nRepository %s\nCreated %s · Updated %s\n",
-			detail.ID, detail.Status, detail.Title, detail.RepositoryID, capsuleTimeLabel(detail.CreatedAt), capsuleTimeLabel(detail.UpdatedAt))
-		fmt.Fprintf(&out, "%d executions · %d recovery candidates · %d recurrences · %d related\n",
-			detail.ExecutionCount, detail.RecoveryCandidateCount, detail.RecurrenceCount, detail.RelatedCount)
+		fmt.Fprintf(&out, "%s · %s\nID\n%s\nRepository %s\nCreated    %s\nUpdated    %s\n",
+			detail.Status, detail.Title, detail.ID, detail.RepositoryID, capsuleTimeLabel(detail.CreatedAt), capsuleTimeLabel(detail.UpdatedAt))
 		if detail.ResolutionReason != "" {
 			fmt.Fprintf(&out, "Resolution note %s\n", detail.ResolutionReason)
 		}
+		out.WriteString("\nOriginal failure\n")
 		writeCapsuleExecution(&out, detail.Original)
+		fmt.Fprintf(&out, "Recovery and relationships\nExecutions  %d\nCandidates  %d\nRecurrences %d\nRelated     %d\n",
+			detail.ExecutionCount, detail.RecoveryCandidateCount, detail.RecurrenceCount, detail.RelatedCount)
 		return strings.TrimSpace(out.String())
 	}
 
 	switch req.Action {
 	case "list":
 		for _, row := range result.Summaries {
-			fmt.Fprintf(&out, "%s · %s · %s\nCreated %s · Updated %s · %d executions · %d relationships\n\n",
-				row.ID, row.Status, row.Title, capsuleTimeLabel(row.CreatedAt), capsuleTimeLabel(row.UpdatedAt),
+			fmt.Fprintf(&out, "%s · %s\n%s\nUpdated %s · %d executions · %d relationships\n\n",
+				row.Status, row.Title, row.ID, capsuleTimeLabel(row.UpdatedAt),
 				row.ExecutionCount, row.RecurrenceCount+row.RelatedCount)
 		}
 	case "executions":
@@ -250,9 +246,16 @@ func writeCapsuleExecution(out *strings.Builder, e app.CapsuleExecutionView) {
 	if e.ExitCode != nil {
 		exit = strconv.Itoa(*e.ExitCode)
 	}
-	fmt.Fprintf(out, "%s · %s · %s · exit %s\n%s → %s\n%q %q\nDirectory %s\nGit %s · %s · %s · %s\nToolchain %s · %s/%s\n\n",
-		e.OperationID, e.Role, e.Outcome, exit, capsuleTimeLabel(e.StartedAt), capsuleTimeLabel(e.FinishedAt),
-		e.Executable, e.Arguments, e.WorkingDirectory, e.GitObservation, capsuleValue(e.Branch), capsuleValue(e.Commit),
+	fmt.Fprintf(out, "%s · %s · exit %s\nOperation  %s\nStarted    %s\nFinished   %s\nExecutable\n%q\n",
+		e.Role, e.Outcome, exit, e.OperationID, capsuleTimeLabel(e.StartedAt), capsuleTimeLabel(e.FinishedAt), e.Executable)
+	if len(e.Arguments) != 0 {
+		out.WriteString("Arguments (ordered)\n")
+		for i, argument := range e.Arguments {
+			fmt.Fprintf(out, "  %d  %q\n", i+1, argument)
+		}
+	}
+	fmt.Fprintf(out, "Directory  %s\nGit        %s · %s · %s · %s\nToolchain  %s · %s/%s\n\n",
+		e.WorkingDirectory, e.GitObservation, capsuleValue(e.Branch), capsuleValue(e.Commit),
 		e.DirtyState, capsuleValue(e.GoVersion), capsuleValue(e.OS), capsuleValue(e.Architecture))
 	if e.Agent != nil {
 		fmt.Fprintf(out, "Agent run %s · %s\nCall fingerprint %s\n\n", e.Agent.RunID, e.Agent.Tool, e.Agent.CallFingerprint)

@@ -125,7 +125,8 @@ from the YAML file's directory.
 Open `/context` in the TUI to see the most recent model request's prompt
 usage. The dashboard separates provider-reported totals from estimated
 category counts and updates during a turn. Use Esc to close, R to refresh
-the view, H for help, and the arrow keys or mouse wheel to scroll.
+the view, H for help, and the arrow keys to scroll. The wheel works when
+terminal mouse reporting is enabled with `/mouse`.
 
 To show utilization and remaining capacity, set
 `llm.context_window_tokens` to the context limit for your selected
@@ -215,13 +216,25 @@ an environment or configuration error, check the current directory's
 startup warning, check the `llm` section and the key named by
 `llm.api_key_env`.
 
-Press Enter to send a prompt
-and Shift+Enter to add a line. If your terminal cannot distinguish those
-keys, use Ctrl+J or Alt+Enter to add a line. Scroll with the mouse wheel,
-click or drag the scrollbar, or use Page Up and Page Down.
-Use Ctrl+End to jump to the latest message. Type `/` for command suggestions,
-then use the arrow keys and Enter to select one. Conversation history stays
-in memory until you use `/clear` or exit.
+Press Enter to send and Shift+Enter to add a line. Ctrl+J or Alt+Enter also
+insert a newline. Up and Down move within a wrapped or multiline input
+before recalling prompts at the edge. Ctrl+P and Ctrl+N recall directly.
+Down restores the unsent draft when you reach the newest position.
+Ctrl+R searches previous prompts. Enter loads a match into the editor,
+and Esc returns to the draft. Page Up and Page Down scroll the conversation.
+Ctrl+End jumps to the latest message.
+
+Drag across visible text to use your terminal's native selection. In the
+VS Code integrated terminal on Windows, Ctrl+C copies an active selection.
+`/mouse` toggles wheel and scrollbar interaction. Use `/mouse on` or
+`/mouse off` to set it explicitly. Turning it off restores
+plain mouse selection. The alternate screen shows one viewport at a time.
+Use the keyboard to bring older content into view before selecting it.
+Set `BOBA_TUI_ASCII=1` if your terminal font needs ASCII cup and spinner
+glyphs.
+
+Type `/` for command suggestions and use the arrow keys and Enter to select
+one. Conversation and prompt history stay in memory until `/clear` or exit.
 
 The `run` command accepts exactly one nonempty message. Only the assistant's
 text goes to stdout. Logs and errors go to stderr; failures exit nonzero.
