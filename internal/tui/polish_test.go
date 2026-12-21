@@ -20,7 +20,7 @@ func TestConversationViewportFollowsOnlyAtBottom(t *testing.T) {
 	if !m.conversation.atBottom() || !strings.Contains(m.View().Content, "message 29") {
 		t.Fatal("the latest entry should be visible")
 	}
-	m.key(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	m.key(tea.KeyPressMsg{Code: tea.KeyPgUp, Mod: tea.ModAlt})
 	top := m.conversation.top
 	visible := strings.Join(m.conversation.visible(), "\n")
 	if m.conversation.atBottom() || !strings.Contains(m.View().Content, "More below") {
@@ -95,7 +95,7 @@ func TestLongResponseNavigation(t *testing.T) {
 	if view := ansi.Strip(m.View().Content); !strings.Contains(view, "Latest response") || !strings.Contains(view, "›") || lipgloss.Height(view) != 24 {
 		t.Fatal("latest response or fixed editor missing")
 	}
-	m.key(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	m.key(tea.KeyPressMsg{Code: tea.KeyPgUp, Mod: tea.ModAlt})
 	if view := ansi.Strip(m.View().Content); strings.Contains(view, "Latest response") || !strings.Contains(view, "More below") {
 		t.Fatal("PageUp did not reveal earlier output")
 	}
@@ -116,7 +116,7 @@ func TestLongResponseNavigation(t *testing.T) {
 func TestKeyboardSelectionAndBrand(t *testing.T) {
 	m := newModel(t.Context(), nil, Settings{Model: "mock-model", Workspace: "boba"}, NewApproval(time.Second), nil)
 	view := ansi.Strip(m.View().Content)
-	for _, fragment := range []string{"BOBA", "│•••│", "YOUR LLM. YOUR TOOLS. YOUR RUNTIME.", "Model  mock-model", "Workspace  boba", "Ask Boba anything…"} {
+	for _, fragment := range []string{"╰•••╯", "BOBA", "YOUR LLM. YOUR TOOLS. YOUR RUNTIME.", "Model  mock-model", "Workspace  boba", "Ask Boba anything…"} {
 		if !strings.Contains(view, fragment) {
 			t.Errorf("header or editor missing %q", fragment)
 		}

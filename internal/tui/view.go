@@ -1,33 +1,11 @@
 package tui
 
 import (
-	"strconv"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
-)
-
-const (
-	backgroundColor = "#030712"
-	surfaceColor    = "#0B1426"
-	borderColor     = "#172554"
-	primaryColor    = "#2563EB"
-	accentColor     = "#22D3EE"
-	textColor       = "#DBEAFE"
-	successColor    = "#4ADE80"
-	warningColor    = "#FACC15"
-	errorColor      = "#FB7185"
-)
-
-var (
-	textStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(textColor))
-	blue      = textStyle.Foreground(lipgloss.Color(accentColor))
-	yellow    = textStyle.Foreground(lipgloss.Color(warningColor))
-	green     = textStyle.Foreground(lipgloss.Color(successColor))
-	red       = textStyle.Foreground(lipgloss.Color(errorColor))
-	cursor    = textStyle.Background(lipgloss.Color(primaryColor)).Bold(true)
 )
 
 func (m *model) inset() int {
@@ -39,16 +17,11 @@ func (m *model) inset() int {
 
 func (m *model) contentWidth() int { return max(1, m.width-2*m.inset()) }
 
-func (m *model) fullHeader() bool { return m.width >= 48 && m.height >= 17 }
-
 func (m *model) headerHeight() int {
-	if m.fullHeader() {
-		return 7
+	if m.width < 38 || m.height < 9 {
+		return 2
 	}
-	if m.height >= 10 {
-		return 3
-	}
-	return 2
+	return 3
 }
 
 func (m *model) suggestionRows() []string {
@@ -64,14 +37,14 @@ func (m *model) suggestionRows() []string {
 	}
 	if lipgloss.Width(strings.Join(items, "  "))+3 <= width {
 		badges := append([]string(nil), items...)
-		badges[selected] = blue.Bold(true).Render(badges[selected])
-		return []string{blue.Render("›") + "  " + strings.Join(badges, "  ")}
+		badges[selected] = rose.Bold(true).Render(badges[selected])
+		return []string{rose.Render("›") + "  " + strings.Join(badges, "  ")}
 	}
 	start := min(max(0, selected-1), max(0, len(items)-3))
 	var rows []string
 	for i := start; i < min(len(items), start+3); i++ {
 		if i == selected {
-			rows = append(rows, blue.Bold(true).Render("› "+items[i]))
+			rows = append(rows, rose.Bold(true).Render("› "+items[i]))
 		} else {
 			rows = append(rows, "  "+items[i])
 		}
@@ -96,59 +69,35 @@ func (m *model) conversationHeight() int {
 	return max(1, m.height-reserved)
 }
 
-func (m *model) approvalLines() []string {
-	req := m.pending.request
-	lines := []string{"Approval required · " + strconv.QuoteToASCII(req.Tool), strconv.QuoteToASCII(req.Preview.Operation)}
-	for _, detail := range req.Preview.Details {
-		lines = append(lines, singleLine(detail.Label)+": "+strconv.QuoteToASCII(detail.Value))
-	}
-	return strings.Split(ansi.Wrap(strings.Join(lines, "\n"), m.contentWidth(), ""), "\n")
-}
-
-func (m *model) approvalFits() bool {
-	if m.width < 24 || m.height < 5 {
-		return false
-	}
-	lines := m.approvalLines()
-	for _, line := range lines {
-		if lipgloss.Width(line) > m.contentWidth() {
-			return false
-		}
-	}
-	return len(lines) <= m.conversationHeight()
-}
-
 func (m *model) header() []string {
 	status := m.status()
 	statusStyle := green
-	if m.runtime == nil || m.cancelTurn != nil || m.pending != nil {
+	if m.runtime == nil || m.loading() || m.pending != nil {
 		statusStyle = yellow
 	}
 	workspace := singleLine("Workspace  " + available(m.settings.Workspace))
 	model := singleLine("Model  " + available(m.settings.Model))
-	title := textStyle.Bold(true).Render("BOBA")
+	if m.loading() {
+		status = "Working"
+	}
+	if m.mouseReporting {
+		status = "Mouse on · " + status
+	}
 	badge := statusStyle.Bold(true).Render(singleLine(status))
-	if !m.fullHeader() {
-		header := []string{title + "  " + badge, model}
-		if m.headerHeight() == 3 {
-			header = append(header, workspace)
-		} else {
-			header[1] += " · " + workspace
-		}
-		return header
-	}
-	bottle := []string{"   ╷    ", " ╭─┴─╮  ", " │•••│  ", " ╰───╯  "}
-	brand := []string{"", title, blue.Render("YOUR LLM. YOUR TOOLS. YOUR RUNTIME."), ""}
-	var header []string
-	for i, row := range bottle {
-		header = append(header, blue.Render(row)+brand[i])
-	}
 	width := m.contentWidth()
-	info := pair(model, workspace, width)
-	header = append(header, info, strings.Repeat("─", width))
-	caption := blue.Bold(true).Render("CONVERSATION")
-	header = append(header, pair(caption, badge, width))
-	return header
+	cup := [3]string{"  ╷  ", "╭───╮", "╰•••╯"}
+	if m.settings.ASCII {
+		cup = [3]string{"  |  ", "/---\\", "\\ooo/"}
+	}
+	if m.headerHeight() == 2 {
+		return []string{pair(rose.Bold(true).Render("BOBA"), badge, width),
+			pair(muted.Render(model), muted.Render(workspace), width)}
+	}
+	return []string{
+		pair(rose.Render(cup[0])+"  "+rose.Bold(true).Render("BOBA"), badge, width),
+		rose.Render(cup[1]) + "  " + muted.Render("YOUR LLM. YOUR TOOLS. YOUR RUNTIME."),
+		rose.Render(cup[2]) + "  " + pair(muted.Render(model), muted.Render(workspace), width-7),
+	}
 }
 
 func pair(left, right string, width int) string {
@@ -157,45 +106,67 @@ func pair(left, right string, width int) string {
 	return left + strings.Repeat(" ", max(0, width-lipgloss.Width(left)-lipgloss.Width(right))) + right
 }
 
-func (m *model) paint(row, color string) string {
+func (m *model) paint(row string) string {
 	width := m.contentWidth()
 	row = strings.Repeat(" ", m.inset()) + ansi.Truncate(row, width, "…")
-	return textStyle.Background(lipgloss.Color(color)).Width(m.width).Render(row)
+	row += strings.Repeat(" ", max(0, m.width-lipgloss.Width(row)))
+	row = sgr.ReplaceAllStringFunc(row, func(sequence string) string {
+		// Child styles may reset or replace the background. Reassert the
+		// frame color before the next cell, including the right-side padding.
+		if sequence == "\x1b[m" || sequence == "\x1b[0m" {
+			return sequence + frameText + frameBG
+		}
+		return sequence + frameBG
+	})
+	return frameText + frameBG + row + "\x1b[0m"
+}
+
+func (m *model) finishFrame(frame []string) string {
+	for len(frame) < m.height {
+		frame = append(frame, m.paint(""))
+	}
+	return strings.Join(frame[:min(m.height, len(frame))], "\n")
 }
 
 func (m *model) View() tea.View {
 	view := tea.NewView(m.render())
 	view.AltScreen = true
-	view.MouseMode = tea.MouseModeCellMotion
+	view.BackgroundColor = lipgloss.Color(backgroundColor)
+	if m.mouseReporting {
+		view.MouseMode = tea.MouseModeCellMotion
+	}
 	return view
 }
 
 func (m *model) render() string {
 	if m.height < 5 || m.width < 12 {
-		return ansi.Truncate("Resize terminal", max(0, m.width), "")
+		if m.width <= 0 || m.height <= 0 {
+			return ""
+		}
+		return m.finishFrame([]string{m.paint("Resize terminal")})
 	}
 	if m.contextPanel.open && (m.pending == nil || m.pending.ctx.Err() != nil) {
 		return m.renderContext()
 	}
 	var frame []string
-	for i, row := range m.header() {
-		if m.fullHeader() && i == 5 {
-			row = textStyle.Foreground(lipgloss.Color(borderColor)).Render(row)
-		}
-		frame = append(frame, m.paint(row, backgroundColor))
+	for _, row := range m.header() {
+		frame = append(frame, m.paint(row))
 	}
 	approving := m.pending != nil && m.pending.ctx.Err() == nil
 	if approving {
-		if !m.approvalFits() {
-			frame = append(frame, m.paint(yellow.Render("Resize to approve"), surfaceColor))
+		lines, safe := m.permissionPanel()
+		if !safe {
+			frame = append(frame, m.paint(yellow.Render("Permission preview unavailable")))
+		} else if !m.approvalFits() {
+			frame = append(frame, m.paint(yellow.Render("Resize to approve")))
 		} else {
-			for _, line := range m.approvalLines() {
-				frame = append(frame, m.paint(yellow.Render(line), surfaceColor))
+			for _, line := range lines {
+				frame = append(frame, m.paint(line))
 			}
 		}
 	} else if m.customScreen != nil {
 		for _, row := range m.customToolRows() {
-			frame = append(frame, m.paint(row, surfaceColor))
+			frame = append(frame, m.paint(row))
 		}
 	} else {
 		rows := m.conversation.visible()
@@ -210,48 +181,57 @@ func (m *model) render() string {
 				row = ansi.Truncate(row, width, "…")
 				row += strings.Repeat(" ", max(0, width-lipgloss.Width(row))+1)
 				if i >= bar.start && i < bar.start+bar.size {
-					row += blue.Render("┃")
+					row += rose.Render("┃")
 				} else {
 					row += textStyle.Foreground(lipgloss.Color(borderColor)).Render("│")
 				}
 			}
-			frame = append(frame, m.paint(row, backgroundColor))
+			frame = append(frame, m.paint(row))
 		}
 	}
 	for len(frame) < m.conversationHeight()+m.headerHeight() {
-		frame = append(frame, m.paint("", backgroundColor))
+		frame = append(frame, m.paint(""))
 	}
 	for _, row := range m.suggestionRows() {
-		frame = append(frame, m.paint(row, surfaceColor))
+		frame = append(frame, m.paint(row))
 	}
 	if m.dividerRows() > 0 {
-		divider := textStyle.Foreground(lipgloss.Color(primaryColor)).Render(strings.Repeat("─", m.contentWidth()))
-		frame = append(frame, m.paint(divider, surfaceColor))
+		divider := lipgloss.NewStyle().Foreground(lipgloss.Color(secondaryAccent)).Render(strings.Repeat("─", m.contentWidth()))
+		if m.loading() && !approving {
+			divider = rose.Bold(true).Render(m.loadingLabel(m.workStatus()))
+		}
+		frame = append(frame, m.paint(divider))
 	}
 	for _, line := range m.editorRows() {
-		frame = append(frame, m.paint(line, surfaceColor))
+		frame = append(frame, m.paint(line))
 	}
-	hints := "Enter send · Shift+Enter newline · Wheel scroll · /help"
+	hints := "Enter send · ↑/↓ prompts · PgUp/PgDn scroll · /help"
 	switch {
 	case approving && m.approvalFits():
-		hints = "Y approve · N deny · Esc deny"
+		hints = "[Y] Approve   [N] Deny   [Esc] Deny"
 	case approving:
 		hints = "N / Esc deny"
+	case m.loading() && m.dividerRows() == 0:
+		hints = m.loadingLabel(m.workStatus())
 	case m.customScreen != nil:
 		hints = m.customToolHints()
-	case m.capsuleBusy:
-		hints = "Loading capsule data…"
+	case m.promptSearch != nil:
+		matches := m.promptMatches()
+		hints = "No matches · Esc cancel"
+		if m.promptSearch.selected < len(matches) {
+			hints = "Enter recall · Esc cancel · " + singleLine(matches[m.promptSearch.selected])
+		}
 	case !m.conversation.atBottom():
-		hints = "↓ More below · Wheel / PgDn scroll · Ctrl+End latest"
+		hints = "↓ More below · PgDn scroll · Ctrl+End latest"
 	case m.browsing:
-		hints = "History · ↑/↓ scroll · Home/End · Tab input"
+		hints = "Conversation · ↑/↓ and PgUp/PgDn scroll · Tab input"
 	case len(m.suggestions()) != 0:
 		hints = "↑/↓ select · Enter run · Esc dismiss"
 	case m.cancelTurn != nil:
 		hints = "Ctrl+C cancel · PgUp/PgDn scroll · /help"
 	}
-	frame = append(frame, m.paint(hints, backgroundColor))
-	return strings.Join(frame, "\n")
+	frame = append(frame, m.paint(muted.Render(hints)))
+	return m.finishFrame(frame)
 }
 
 func singleLine(value string) string { return strings.ReplaceAll(cleanText(value), "\n", " ") }

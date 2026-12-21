@@ -15,6 +15,15 @@ func TestMouseWheelAndScrollbarFollowViewport(t *testing.T) {
 	for i := range 60 {
 		m.add("Note", fmt.Sprint(i))
 	}
+	if m.View().MouseMode != tea.MouseModeNone {
+		t.Fatal("native terminal selection requires mouse reporting off by default")
+	}
+	topBeforeWheel := m.conversation.top
+	m.Update(tea.MouseWheelMsg{X: 3, Y: m.headerHeight(), Button: tea.MouseWheelUp})
+	if m.conversation.top != topBeforeWheel {
+		t.Fatal("native selection mode consumed a mouse event")
+	}
+	m.slash("/mouse")
 	view := m.View()
 	if view.MouseMode != tea.MouseModeCellMotion || !strings.Contains(view.Content, "┃") || !strings.Contains(view.Content, "│") {
 		t.Fatal("missing scrollbar or mouse reporting")
@@ -56,5 +65,9 @@ func TestMouseWheelAndScrollbarFollowViewport(t *testing.T) {
 	}
 	if !m.conversation.atBottom() {
 		t.Fatal("resizing while following lost the latest reply")
+	}
+	m.slash("/mouse")
+	if m.View().MouseMode != tea.MouseModeNone {
+		t.Fatal("toggle did not restore native selection mode")
 	}
 }

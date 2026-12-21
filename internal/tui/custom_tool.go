@@ -109,7 +109,7 @@ func (m *model) customToolHints() string {
 
 func (m *model) customToolRows() []string {
 	s := m.customScreen
-	rows := []string{blue.Bold(true).Render("CUSTOM TOOL MANAGER")}
+	rows := []string{rose.Bold(true).Render("CUSTOM TOOL MANAGER")}
 	switch s.stage {
 	case "menu", "select", "template":
 		title := "Choose an action"
@@ -129,7 +129,7 @@ func (m *model) customToolRows() []string {
 			}
 			line := prefix + singleLine(s.choices[i].label)
 			if i == s.index {
-				line = blue.Bold(true).Render(line)
+				line = rose.Bold(true).Render(line)
 			}
 			rows = append(rows, line)
 		}

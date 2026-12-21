@@ -32,26 +32,29 @@ type githubDone struct {
 type githubPages struct{ next *github.RepositoryCursor }
 
 func (m *model) runGitHub(args []string) tea.Cmd {
-	usage := "/github connect [--session] · /github status · /github repos [next] · /github select owner/repo · /github issues · /github pulls · /github disconnect"
+	showHelp := func() {
+		m.showReference("GitHub help", referenceText("GitHub connection and repository commands.",
+			"/github status", githubReference))
+	}
 	if len(args) == 0 {
-		m.add("GitHub", usage)
+		showHelp()
 		return nil
 	}
 	action := strings.ToLower(args[0])
 	switch action {
 	case "connect":
 		if len(args) > 2 || len(args) == 2 && args[1] != "--session" {
-			m.add("GitHub", usage)
+			showHelp()
 			return nil
 		}
 	case "select":
 		if len(args) != 2 {
-			m.add("GitHub", usage)
+			showHelp()
 			return nil
 		}
 	case "repos":
 		if len(args) > 2 || len(args) == 2 && args[1] != "next" {
-			m.add("GitHub", usage)
+			showHelp()
 			return nil
 		}
 		if len(args) == 2 && m.githubPages.next == nil {
@@ -60,11 +63,11 @@ func (m *model) runGitHub(args []string) tea.Cmd {
 		}
 	case "status", "issues", "pulls", "disconnect":
 		if len(args) != 1 {
-			m.add("GitHub", usage)
+			showHelp()
 			return nil
 		}
 	default:
-		m.add("GitHub", usage)
+		showHelp()
 		return nil
 	}
 	manager, ok := m.toolManager.(githubManager)

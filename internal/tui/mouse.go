@@ -1,6 +1,28 @@
 package tui
 
-import tea "charm.land/bubbletea/v2"
+import (
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+)
+
+func (m *model) setMouseMode(args []string) {
+	enabled := !m.mouseReporting
+	if len(args) != 0 {
+		option := strings.ToLower(args[0])
+		if len(args) != 1 || (option != "on" && option != "off") {
+			m.add("Terminal", "Usage: /mouse [on|off]")
+			return
+		}
+		enabled = option == "on"
+	}
+	m.mouseReporting, m.scrollDragging, m.scrollGrab = enabled, false, 0
+	if enabled {
+		m.add("Terminal", "Mouse interaction: ENABLED\nWheel and scrollbar are active. Use /mouse off for terminal-native selection.")
+	} else {
+		m.add("Terminal", "Mouse interaction: DISABLED\nYour terminal handles drag-to-select and copy.")
+	}
+}
 
 type scrollbar struct {
 	start, size, travel int
@@ -22,7 +44,8 @@ func (m *model) mouse(event tea.MouseMsg) {
 		m.scrollDragging = false
 		return
 	}
-	if m.pending != nil || m.width < 12 || m.height < 5 {
+	if m.pending != nil || m.customScreen != nil || m.width < 12 || m.height < 5 {
+		m.scrollDragging = false
 		return
 	}
 	position := event.Mouse()
