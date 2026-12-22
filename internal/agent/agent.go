@@ -68,6 +68,12 @@ func WithSystemInstruction(text string) Option {
 	return func(a *Agent) { a.systemInstruction = text }
 }
 
+// WithToolRunState allocates application-owned tool state once per turn,
+// including turns resumed after a provider failure.
+func WithToolRunState(newState func() any) Option {
+	return func(a *Agent) { a.newToolRunState = newState }
+}
+
 type toolResultObserverKey struct{}
 
 // WithToolResultObserver observes the same completed tool results sent back to
@@ -86,6 +92,7 @@ type Agent struct {
 	selector          ContextSelector
 	requestLimit      int
 	systemInstruction string
+	newToolRunState   func() any
 }
 
 // New assembles an agent with explicit dependencies.
@@ -135,6 +142,9 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message, referen
 		runID:   rand.Text(),
 		history: history, active: []llm.Message{{Role: llm.RoleUser, Content: message}},
 		reference: reference, remainingCalls: MaxToolCalls, remainingTime: RunTimeout,
+	}
+	if a.newToolRunState != nil {
+		state.toolRunState = a.newToolRunState()
 	}
 	return a.continueTurn(ctx, state, turn)
 }
@@ -246,13 +256,13 @@ func (a *Agent) continueTurn(ctx context.Context, state *turnState, turn *[]llm.
 			if err := ctx.Err(); err != nil {
 				return llm.Response{}, err
 			}
-			result, err := a.executor.Execute(withToolInvocation(ctx, state.runID, call), call)
+			result, err := a.executor.Execute(withToolInvocation(ctx, state.runID, call, state.toolRunState), call)
 			if err != nil {
 				result = recoverableMessage(err)
 				if result == "" {
 					return llm.Response{}, err
 				}
-				if !llm.ValidToolArguments(call.Arguments) {
+				if errors.Is(err, tools.ErrMalformedArguments) || !llm.ValidToolArguments(call.Arguments) {
 					// Preserve the call ID and error for the model, but don't
 					// replay invalid JSON in the API or the saved transcript.
 					// The executor saw the original arguments and rejected them.

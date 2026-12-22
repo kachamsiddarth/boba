@@ -62,6 +62,37 @@ func TestAgentProfileResolution(t *testing.T) {
 	}
 }
 
+func TestDispatchConfiguration(t *testing.T) {
+	const child = "  children:\n    reviewer:\n      provider_profile: router\n      allowed_tools: []\n"
+	for _, tc := range []struct {
+		name, dispatch string
+		want           DispatchLimits
+		err            bool
+	}{
+		{"defaults", "  dispatch: {}\n", DispatchLimits{3, 5}, false},
+		{"reduced", "  dispatch: {max_concurrent_children: 1, max_children_per_run: 2}\n", DispatchLimits{1, 2}, false},
+		{"invalid concurrency", "  dispatch: {max_concurrent_children: 4}\n", DispatchLimits{}, true},
+		{"invalid run limit", "  dispatch: {max_children_per_run: 0}\n", DispatchLimits{}, true},
+		{"unknown option", "  dispatch: {random_field: true}\n", DispatchLimits{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := loadAgentFixture(t, providerYAML+"agents:\n"+child+tc.dispatch)
+			if tc.err {
+				if err == nil {
+					t.Fatal("accepted invalid dispatch config")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if limits, err := cfg.ResolveDispatch(); err != nil || limits != tc.want {
+				t.Fatalf("limits=%+v error=%v", limits, err)
+			}
+		})
+	}
+}
+
 func TestDefaultAgentProfile(t *testing.T) {
 	const legacy = "llm:\n  provider: groq\n  base_url: https://api.groq.com/openai/v1\n  model: groq-model\n  api_key_env: GROQ_API_KEY\n"
 	for _, suffix := range []string{"", "agents:\n  orchestrator: {}\n"} {
@@ -89,6 +120,7 @@ func TestInvalidAgentConfiguration(t *testing.T) {
 		{"unknown provider field", providerYAML + "    api_key: secret-sentinel\n", "invalid configuration"},
 		{"unknown agents field", providerYAML + "agents:\n  extra: secret-sentinel\n", "invalid configuration"},
 		{"unknown agent field", providerYAML + mom + "    extra: secret-sentinel\n", "invalid configuration"},
+		{"multiline capability description", providerYAML + child + "      description: |\n        First line\n        Second line\n      allowed_tools: []\n", "agent description"},
 		{"zero request limit", providerYAML + mom + "    max_provider_requests: 0\n", "between 1 and 12"},
 		{"above request limit", providerYAML + mom + "    max_provider_requests: 13\n", "between 1 and 12"},
 		{"duplicate tool", providerYAML + child + "      allowed_tools: [read_file, read_file]\n", "unique exact"},

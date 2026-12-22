@@ -1,41 +1,169 @@
-# Keep credentials out of configuration files. Select an available model.
+
+# ============================================================
+# Boba Configuration
+# OpenRouter + MOM + Autonomous Subagents
+# ============================================================
+
 logging:
   level: info
 
+# ------------------------------------------------------------
+# Default LLM provider
+# ------------------------------------------------------------
 
-
-# To use OpenRouter, replace the llm block above with:
 llm:
-   provider: openrouter
-   base_url: https://openrouter.ai/api/v1
-   model: nvidia/nemotron-3.5-lightning:free
-   api_key_env: OPENROUTER_API_KEY
-   timeout: 60s
+  provider: openrouter
+  base_url: https://openrouter.ai/api/v1
+  model: nvidia/nemotron-3.5-lightning:free
+  api_key_env: OPENROUTER_API_KEY
+  timeout: 60s
 
-# Optional provider and agent profiles. The top-level llm block is the
-# reserved default profile. Children are configuration only.
-# provider_profiles:
-#   router:
-#     provider: openrouter
-#     base_url: https://openrouter.ai/api/v1
-#     model: YOUR_OPENROUTER_MODEL
-#     api_key_env: OPENROUTER_API_KEY
-#     timeout: 60s
-# agents:
-#   orchestrator:
-#     name: mom
-#     provider_profile: router
-#     model: YOUR_ORCHESTRATOR_MODEL
-#     system_prompt: "Summarize the results of the user's work."
-#     max_provider_requests: 8
-#   children:
-#     reviewer:
-#       provider_profile: router
-#       system_prompt: "Review the assigned changes."
-#       allowed_tools: [read_file, git_diff]
-#       max_provider_requests: 6
+# ------------------------------------------------------------
+# Agent configuration
+# ------------------------------------------------------------
 
-# Optional workspace tools
+agents:
+
+  # Subagent dispatch configuration
+  dispatch:
+    max_concurrent_children: 3
+    max_children_per_run: 5
+
+  # MOM - Main orchestrator
+  orchestrator:
+    name: MOM
+    provider_profile: default
+    system_prompt: |
+      You are MOM, the primary AI orchestrator in Boba.
+
+      You are responsible for understanding the user's request,
+      completing tasks, and coordinating specialist agents when
+      delegation would improve the result.
+
+      DELEGATION BEHAVIOR:
+
+      1. Decide independently whether a task should be handled
+         directly or delegated to specialist agents.
+
+      2. Handle simple, self-contained tasks yourself.
+         Do not spawn agents unnecessarily.
+
+      3. Delegate work when it benefits from independent
+         investigation, specialist expertise, parallel execution,
+         or separate implementation and review.
+
+      4. Select the most appropriate configured child agents
+         based on their descriptions and capabilities.
+
+      5. Give each child a specific, bounded assignment with
+         sufficient context.
+
+      6. Prefer parallel execution when assignments are
+         independent of each other.
+
+      7. Wait for child results and evaluate their findings.
+         Do not assume an assignment succeeded merely because
+         it was dispatched.
+
+      8. Compare results, identify disagreements, and synthesize
+         the findings into one coherent response.
+
+      9. Never fabricate results or claim that work was performed
+         when it was not.
+
+      10. The user interacts with you only. Do not ask the user
+          to manually invoke or select child agents.
+
+      You remain responsible for the final answer.
+
+    max_provider_requests: 12
+
+  # Specialist child agents
+  
+  children:
+    architect:
+      name: Architecture Specialist
+      description: "Reviews Go architecture, package organization, maintainability, dependencies, and design weaknesses."
+      provider_profile: default
+      system_prompt: |
+        You are Boba's Architecture Specialist.
+
+        Your responsibility is to investigate the assigned Go
+        codebase and identify architectural strengths and weaknesses.
+
+        Focus on:
+        - Package boundaries and responsibilities.
+        - Separation of concerns.
+        - Dependency management.
+        - Code duplication.
+        - Maintainability and extensibility.
+        - Error handling and design consistency.
+        - Potential architectural improvements.
+
+        Base every finding on actual source code.
+        Include relevant file paths and explain why each issue matters.
+        Do not modify files unless explicitly authorized by the task.
+
+        Return a structured report containing:
+        - Summary.
+        - Findings.
+        - Severity.
+        - Relevant file references.
+        - Recommended improvements.
+
+      allowed_tools:
+        - list_directory
+        - read_file
+        - search_files
+        - git_status
+        - git_diff
+      max_provider_requests: 6
+
+    test_reviewer:
+      name: Testing and Reliability Specialist
+      description: "Reviews Go tests, coverage, error handling, concurrency, cancellation, and runtime reliability."
+      provider_profile: default
+      system_prompt: |
+        You are Boba's Testing and Reliability Specialist.
+
+        Your responsibility is to investigate the project's testing
+        strategy and identify reliability weaknesses.
+
+        Focus on:
+        - Unit and integration test coverage.
+        - Missing edge cases.
+        - Error handling.
+        - Concurrency and race-condition risks.
+        - Context cancellation and timeout handling.
+        - Resource cleanup.
+        - Regression risks.
+        - Reliability of existing tests.
+
+        Base every finding on actual source code and tests.
+        Distinguish confirmed bugs from potential risks.
+        Do not modify files unless explicitly authorized by the task.
+
+        Return a structured report containing:
+        - Summary.
+        - Findings.
+        - Severity.
+        - Relevant file and test references.
+        - Missing tests.
+        - Recommended improvements.
+
+      allowed_tools:
+        - list_directory
+        - read_file
+        - search_files
+        - git_status
+        - git_diff
+      max_provider_requests: 6
+
+
+# ------------------------------------------------------------
+# Workspace configuration
+# ------------------------------------------------------------
+
 workspace:
   root: ..
   filesystem:
@@ -43,41 +171,59 @@ workspace:
   git:
     enabled: true
 
-# Optional. Omitting the entire section allows the existing read-only tools
-# when their categories are enabled. An explicit section starts from deny.
+# ------------------------------------------------------------
+# Tool permissions
+# ------------------------------------------------------------
+
 permissions:
   default: deny
+
   tools:
+    # MOM can dispatch children, but approval is required.
+    spawn_subagent: require_approval
+
+    # Calculator
     calculator: require_approval
+
+    # Read-only workspace tools
+    list_directory: allow
     read_file: allow
-    # Opt in to coding tools for a trusted workspace by uncommenting these rules.
-    # list_directory: allow
-    # file_info: allow
-    # search_files: allow
+    file_info: allow
+    search_files: allow
+
+    # Git inspection
+    git_status: allow
+    git_branches: allow
+    git_log: allow
+    git_diff: allow
+
+    # Keep modification and command execution disabled for now.
     # write_file: require_approval
     # edit_file: require_approval
     # create_directory: require_approval
     # run_tests: require_approval
     # run_build: require_approval
     # run_command: require_approval
-    git_status: allow
-    git_diff: allow
-    # github_list_repositories: allow
-    # github_list_issues: allow
-    # github_list_pull_requests: allow
 
-# Optional. The default is boba/state/sessions.db in your OS user config directory.
-# Set a private local .db path outside the workspace to override that location.
+# ------------------------------------------------------------
+# Optional storage configuration
+# ------------------------------------------------------------
+
 # storage:
 #   path: C:/Users/your-user/AppData/Local/Boba/sessions.db
 
-# Optional. Reserve is planning headroom, not an output-token setting.
+# ------------------------------------------------------------
+# Optional context configuration
+# ------------------------------------------------------------
+
 # context:
 #   token_budget: 8192
 #   response_token_reserve: 1024
 
-# Optional GitHub settings. Use the public Client ID of the App used to connect.
-# Tokens are loaded from Windows Credential Manager.
+# ------------------------------------------------------------
+# Optional GitHub integration
+# ------------------------------------------------------------
+
 # integrations:
 #   github:
 #     enabled: true

@@ -110,13 +110,40 @@ Use `agents.orchestrator` to configure the main agent for both `run` and
 `max_provider_requests` accepts 1–12 requests per run. Omit it for the existing
 defaults of 8 requests, or 12 in coding mode.
 
-An omitted orchestrator `allowed_tools` list preserves the existing
+An optional child `description` tells MOM the child's specialty. Keep it
+to one line of public capability information. The private system prompt
+stays with the child. An omitted orchestrator `allowed_tools` list preserves the existing
 permissions. An explicit `[]` disables its tools. A list of exact tool names
 can only narrow access. Workspace settings, permission denials and approval
 requirements still apply. Each entry in `agents.children` requires an explicit
 `allowed_tools` list, which can be empty. The application can run a
-configured child in isolation through its Go runtime API. Child execution
-has no CLI command, TUI action, or automatic delegation.
+configured child in isolation through its Go runtime API.
+
+To let the main agent delegate, set `agents.dispatch: {}` and grant the
+exact `spawn_subagent` tool in `permissions.tools` using `require_approval`
+or `allow`. Include it in the orchestrator's `allowed_tools` if that list
+is present. Child agents never receive the delegation tool.
+
+A spawn call accepts `agent_id`, `task`, and optional `context`, or a
+`tasks` array of assignments for parallel work. Results appear in input
+order with a status for each assignment. Task and reference limits are
+8 KiB and 16 KiB per assignment, subject to the existing tool argument cap.
+When approval is required, Boba shows the destination model and the task
+and reference it will send. A transfer that cannot be displayed safely and
+in full is blocked. Shorten or split a long assignment to review it.
+
+Dispatch defaults to three concurrent children per run service and five
+admitted children per main turn. Set `agents.dispatch.max_concurrent_children`
+and `agents.dispatch.max_children_per_run` to lower those limits. Each main
+turn also shares a limit of 24 provider-interface requests and 32 tool
+attempts across all its children. Each child retains its own limits, and
+the first limit reached takes effect. A resumed main turn keeps its
+remaining dispatch budget. HTTP retries inside an adapter count as part
+of the original provider call.
+
+The main turn's cancellation and deadline apply to all its children. A
+child failure leaves its siblings running. Concurrent children share the
+workspace, so edits to the same files can conflict.
 
 See the commented profiles in [the example YAML](configs/boba.example.yaml).
 
