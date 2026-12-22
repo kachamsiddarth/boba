@@ -183,8 +183,13 @@ func (a *Application) BuildRunService(cfg *config.LLM, getenv func(string) strin
 		return nil, err
 	}
 	service, err := a.newWorkspaceRunService(provider, cfg.Model, approval, apiKey)
-	if err == nil && a.radarEvents.EventsEnabled {
-		service.radarCapture.ProviderKey = apiKey
+	if err == nil {
+		if a.radarEvents.EventsEnabled {
+			service.radarCapture.ProviderKey = apiKey
+		}
+		if len(a.children) > 0 {
+			service.childDeps = &childDependencies{getenv: getenv, httpClient: httpClient, approval: approval}
+		}
 	}
 	return service, err
 }
@@ -256,11 +261,7 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 			instructions += prompt
 		}
 		if profile.AllowedTools != nil {
-			allowed := make(map[string]struct{}, len(profile.AllowedTools))
-			for _, name := range profile.AllowedTools {
-				allowed[name] = struct{}{}
-			}
-			policy = agentToolPolicy{base: policy, allowed: allowed}
+			policy = restrictAgentTools(policy, profile.AllowedTools)
 		}
 	}
 	if requestLimit != 0 {
@@ -292,6 +293,14 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 type agentToolPolicy struct {
 	base    permissions.PolicyEngine
 	allowed map[string]struct{}
+}
+
+func restrictAgentTools(base permissions.PolicyEngine, names []string) agentToolPolicy {
+	policy := agentToolPolicy{base: base, allowed: make(map[string]struct{}, len(names))}
+	for _, name := range names {
+		policy.allowed[name] = struct{}{}
+	}
+	return policy
 }
 
 func (p agentToolPolicy) Evaluate(ctx context.Context, req permissions.Request) (permissions.Decision, error) {

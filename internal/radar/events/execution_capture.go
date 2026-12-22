@@ -26,12 +26,13 @@ import (
 // CaptureOptions supplies a local warning sink and optional credential to redact.
 // Credentials are never included in capture metadata.
 type CaptureOptions struct {
-	ExecutionProfile string
-	Agent            *AgentExecution
-	OnCapsuleSaved   func(id string)
-	Warn             func(string)
-	ProviderKeyEnv   string
-	ProviderKey      string
+	ExecutionProfile      string
+	Agent                 *AgentExecution
+	OnCapsuleSaved        func(id string)
+	Warn                  func(string)
+	ProviderKeyEnv        string
+	ProviderKey           string
+	AdditionalProviderKey string // The credential of a child sharing the tool owner.
 }
 
 // AgentExecution contains only local correlation metadata, never raw tool IDs.
@@ -212,7 +213,8 @@ func (c *commandCapture) run(ctx context.Context, cmd *exec.Cmd, run func() erro
 		c.options.warning("Radar could not verify the execution working directory. Bug Capsule capture was skipped.")
 		return run()
 	}
-	scrub := newCaptureRedactor(append(os.Environ(), cmd.Environ()...), c.options.ProviderKeyEnv, c.options.ProviderKey)
+	scrub := newCaptureRedactor(append(os.Environ(), cmd.Environ()...), c.options.ProviderKeyEnv,
+		c.options.ProviderKey, c.options.AdditionalProviderKey)
 	before := observeCaptureGit(ctx, c.root)
 	executableGoVersion := ""
 	// Read the executable's build information without starting a second process.

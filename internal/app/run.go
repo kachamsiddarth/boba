@@ -32,6 +32,7 @@ type RunService struct {
 	radarCapture events.CaptureOptions
 	registry     *tools.Registry
 	policy       permissions.PolicyEngine
+	childDeps    *childDependencies
 }
 
 // Close releases integrations after the caller finishes all runs.
