@@ -53,7 +53,7 @@ type failureTrace struct {
 }
 
 func errorTrace(details errorDetails, malformed bool) failureTrace {
-	code := strings.ToLower(details.Code)
+	code := strings.ToLower(details.code())
 	switch code {
 	case "", "failed_generation", "tool_use_failed", "invalid_api_key", "incorrect_api_key",
 		"authentication_error", "unauthorized", "rate_limit_exceeded", "insufficient_quota",
@@ -122,7 +122,7 @@ func (c *Client) logFailure(ctx context.Context, tools []llm.ToolDefinition, res
 		choice := trace.choice
 		finish := choice.FinishReason
 		switch finish {
-		case "", "stop", "tool_calls", "length", "content_filter", "function_call":
+		case "", "stop", "tool_calls", "length", "content_filter", "function_call", "error":
 		default:
 			finish = "unrecognized"
 		}

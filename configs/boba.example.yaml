@@ -2,13 +2,15 @@
 logging:
   level: info
 
-llm:
-  provider: openai-compatible
-  base_url: https://api.groq.com/openai/v1
-  model: openai/gpt-oss-120b
-  api_key_env: GROQ_API_KEY
-  timeout: 60s
 
+
+# To use OpenRouter, replace the llm block above with:
+llm:
+   provider: openrouter
+   base_url: https://openrouter.ai/api/v1
+   model: nvidia/nemotron-3.5-lightning:free
+   api_key_env: OPENROUTER_API_KEY
+   timeout: 60s
 
 # Optional workspace tools
 workspace:

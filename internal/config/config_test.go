@@ -110,6 +110,8 @@ func TestLLMConfiguration(t *testing.T) {
 		wantErr    bool
 	}{
 		{"valid", valid, false},
+		{"named Groq", strings.Replace(valid, "openai-compatible", "groq", 1), false},
+		{"named OpenRouter", strings.Replace(valid, "openai-compatible", "openrouter", 1), false},
 		{"missing section", "logging: {}", false},
 		{"empty section", "llm: {}", true},
 		{"missing provider", strings.Replace(valid, "provider: openai-compatible", "provider: ''", 1), true},

@@ -18,9 +18,13 @@ import (
 )
 
 func writeRunConfig(t *testing.T, base string) string {
+	return writeRunProviderConfig(t, base, "openai-compatible", "TEST_API_KEY")
+}
+
+func writeRunProviderConfig(t *testing.T, base, provider, keyEnv string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "boba.yaml")
-	data := fmt.Sprintf("logging:\n  level: debug\nllm:\n  provider: openai-compatible\n  base_url: %s\n  model: test-model\n  api_key_env: TEST_API_KEY\n  timeout: 2s\n", base)
+	data := fmt.Sprintf("logging:\n  level: debug\nllm:\n  provider: %s\n  base_url: %s\n  model: test-model\n  api_key_env: %s\n  timeout: 2s\n", provider, base, keyEnv)
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -124,23 +128,28 @@ func TestRunOutputFailureAndCanceledContext(t *testing.T) {
 
 func TestRunDotEnvCredential(t *testing.T) {
 	for _, tt := range []struct {
-		name    string
-		process string
-		present bool
-		want    string
+		name             string
+		provider, keyEnv string
+		process          string
+		present          bool
+		want             string
 	}{
-		{"file fallback", "", false, "dotenv-secret"},
-		{"process wins", "process-secret", true, "process-secret"},
-		{"empty process wins", "", true, ""},
+		{"file fallback", "openai-compatible", "TEST_API_KEY", "", false, "dotenv-secret"},
+		{"process wins", "openai-compatible", "TEST_API_KEY", "process-secret", true, "process-secret"},
+		{"empty process wins", "openai-compatible", "TEST_API_KEY", "", true, ""},
+		{"OpenRouter file fallback", "openrouter", "OPENROUTER_API_KEY", "", false, "dotenv-secret"},
+		{"OpenRouter process wins", "openrouter", "OPENROUTER_API_KEY", "process-secret", true, "process-secret"},
+		{"OpenRouter empty process wins", "openrouter", "OPENROUTER_API_KEY", "", true, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
-			if err := os.WriteFile(".env", []byte("TEST_API_KEY='stale-secret'\nTEST_API_KEY=\"dotenv-secret\"\n"), 0600); err != nil {
+			data := fmt.Sprintf("%s='stale-secret'\n%s=\"dotenv-secret\"\n", tt.keyEnv, tt.keyEnv)
+			if err := os.WriteFile(".env", []byte(data), 0600); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("TEST_API_KEY", tt.process)
+			t.Setenv(tt.keyEnv, tt.process)
 			if !tt.present {
-				if err := os.Unsetenv("TEST_API_KEY"); err != nil {
+				if err := os.Unsetenv(tt.keyEnv); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -156,7 +165,7 @@ func TestRunDotEnvCredential(t *testing.T) {
 			var out, stderr bytes.Buffer
 			cmd := newRootCommand(&out, &stderr, os.LookupEnv)
 			// Keep YAML outside cwd to verify that dotenv is resolved from cwd.
-			cmd.SetArgs([]string{"--config", writeRunConfig(t, server.URL), "run", "example"})
+			cmd.SetArgs([]string{"--config", writeRunProviderConfig(t, server.URL, tt.provider, tt.keyEnv), "run", "example"})
 			err := cmd.Execute()
 			if tt.want == "" {
 				if !errors.Is(err, llm.ErrAuthentication) || calls.Load() != 0 || out.Len() != 0 {
@@ -171,7 +180,7 @@ func TestRunDotEnvCredential(t *testing.T) {
 					t.Fatal("credential was exposed in command output")
 				}
 			}
-			if value, ok := os.LookupEnv("TEST_API_KEY"); value != tt.process || ok != tt.present {
+			if value, ok := os.LookupEnv(tt.keyEnv); value != tt.process || ok != tt.present {
 				t.Fatal("process environment changed")
 			}
 		})

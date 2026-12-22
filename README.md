@@ -62,12 +62,30 @@ automatically. Start with [configs/boba.example.yaml](configs/boba.example.yaml)
 logging:
   level: info
 llm:
-  provider: openai-compatible
+  provider: groq
   base_url: https://api.groq.com/openai/v1
   model: your-model-name
   api_key_env: GROQ_API_KEY
   timeout: 60s
 ```
+
+Existing Groq configurations can keep `provider: openai-compatible`. To use
+OpenRouter, replace the `llm` block with this configuration.
+
+```yaml
+llm:
+  provider: openrouter
+  base_url: https://openrouter.ai/api/v1
+  model: YOUR_MODEL_SLUG
+  api_key_env: OPENROUTER_API_KEY
+  timeout: 60s
+```
+
+Add `OPENROUTER_API_KEY=YOUR_API_KEY` to your local `.env` and replace the
+placeholder there. The same OpenRouter key can authenticate requests to
+different models. Choose a model that supports tool calling if you want Boba
+to use workspace tools. Models that require provider-specific reasoning state
+to continue after a tool call may be incompatible.
 
 Select a model offered by your endpoint. `base_url` is the API base, usually
 ending in `/v1`; Boba appends `/chat/completions` once. URLs must use HTTP or
