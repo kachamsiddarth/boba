@@ -50,6 +50,20 @@ func NewRegistry() *Registry {
 	return &Registry{entries: make(map[string]registered)}
 }
 
+// Restricted snapshots the named registrations, sharing the already validated
+// tool implementations. The owner must keep them open while the view is in use.
+func (r *Registry) Restricted(names []string) *Registry {
+	scoped := NewRegistry()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, name := range names {
+		if entry, ok := r.entries[name]; ok {
+			scoped.entries[name] = entry
+		}
+	}
+	return scoped
+}
+
 // Register validates and snapshots tool metadata before publishing the entry.
 func (r *Registry) Register(tool Tool) error {
 	return r.RegisterBatch([]Tool{tool})
@@ -91,19 +105,31 @@ func (r *Registry) Replace(owned []string, batch []Tool) error {
 	pending := make(map[string]registered, len(batch))
 	for _, tool := range batch {
 		entry, err := prepareRegistration(tool)
-		if err != nil { return err }
-		if _, exists := pending[entry.definition.Name]; exists { return errors.New("tool name is already registered") }
+		if err != nil {
+			return err
+		}
+		if _, exists := pending[entry.definition.Name]; exists {
+			return errors.New("tool name is already registered")
+		}
 		pending[entry.definition.Name] = entry
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	remove := make(map[string]bool, len(owned))
-	for _, name := range owned { remove[name] = true }
-	for name := range pending {
-		if _, exists := r.entries[name]; exists && !remove[name] { return errors.New("tool name is already registered") }
+	for _, name := range owned {
+		remove[name] = true
 	}
-	for name := range remove { delete(r.entries, name) }
-	for name, entry := range pending { r.entries[name] = entry }
+	for name := range pending {
+		if _, exists := r.entries[name]; exists && !remove[name] {
+			return errors.New("tool name is already registered")
+		}
+	}
+	for name := range remove {
+		delete(r.entries, name)
+	}
+	for name, entry := range pending {
+		r.entries[name] = entry
+	}
 	return nil
 }
 

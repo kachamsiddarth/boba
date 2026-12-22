@@ -114,8 +114,9 @@ An omitted orchestrator `allowed_tools` list preserves the existing
 permissions. An explicit `[]` disables its tools. A list of exact tool names
 can only narrow access. Workspace settings, permission denials and approval
 requirements still apply. Each entry in `agents.children` requires an explicit
-`allowed_tools` list, which can be empty. Child profiles can be validated
-and saved, but cannot be invoked in this release.
+`allowed_tools` list, which can be empty. The application can run a
+configured child in isolation through its Go runtime API. Child execution
+has no CLI command, TUI action, or automatic delegation.
 
 See the commented profiles in [the example YAML](configs/boba.example.yaml).
 

@@ -35,7 +35,7 @@ func credentialName(name string) bool {
 	return false
 }
 
-func newCaptureRedactor(environment []string, providerKeyEnv, providerKey string) captureRedactor {
+func newCaptureRedactor(environment []string, providerKeyEnv string, providerKeys ...string) captureRedactor {
 	values := map[string]bool{}
 	add := func(s string) {
 		if s != "" {
@@ -45,7 +45,9 @@ func newCaptureRedactor(environment []string, providerKeyEnv, providerKey string
 			values[string(quoted[1:len(quoted)-1])] = true
 		}
 	}
-	add(providerKey)
+	for _, key := range providerKeys {
+		add(key)
+	}
 	for _, item := range environment {
 		name, value, ok := strings.Cut(item, "=")
 		if ok && (credentialName(name) || strings.EqualFold(name, providerKeyEnv)) {

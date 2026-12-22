@@ -34,6 +34,9 @@ func (a *Application) recordAgentGo(providerKey string) projectexec.Recorder {
 		capture := a.radarCapture
 		capture.ExecutionProfile = "agent_go"
 		capture.ProviderKey = providerKey
+		if key, ok := ctx.Value(childCredentialKey{}).(string); ok {
+			capture.AdditionalProviderKey = key
+		}
 		capture.Warn = func(message string) { a.logger.WarnContext(ctx, message) }
 		if invocation, ok := agent.ToolInvocationFromContext(ctx); ok {
 			capture.Agent = &events.AgentExecution{
