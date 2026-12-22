@@ -61,8 +61,10 @@ func childFixture(t *testing.T, transport codingTransport, approval permissions.
 }
 
 type childWire struct {
-	Model    string
-	Tools    []struct{ Function struct{ Name string } }
+	Model string
+	Tools []struct {
+		Function struct{ Name, Description string }
+	}
 	Messages []struct {
 		Role, Content string
 		ToolCallID    string `json:"tool_call_id"`

@@ -20,6 +20,7 @@ type turnState struct {
 	remainingTime                time.Duration
 	retriedGeneration, retryHint bool
 	completedIDs                 map[string]bool
+	toolRunState                 any
 }
 
 // PausedTurn holds an in-process continuation at a complete tool-batch boundary.

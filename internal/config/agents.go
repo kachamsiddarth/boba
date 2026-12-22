@@ -15,10 +15,39 @@ import (
 type AgentsConfig struct {
 	Orchestrator *AgentConfig           `yaml:"orchestrator,omitempty"`
 	Children     map[string]AgentConfig `yaml:"children,omitempty"`
+	Dispatch     *DispatchConfig        `yaml:"dispatch,omitempty"`
+}
+
+type DispatchConfig struct {
+	MaxConcurrentChildren *int `yaml:"max_concurrent_children,omitempty"`
+	MaxChildrenPerRun     *int `yaml:"max_children_per_run,omitempty"`
+}
+
+type DispatchLimits struct{ Concurrent, PerRun int }
+
+func (c Config) ResolveDispatch() (DispatchLimits, error) {
+	if c.Agents == nil || c.Agents.Dispatch == nil {
+		return DispatchLimits{}, nil
+	}
+	limits := DispatchLimits{Concurrent: 3, PerRun: 5}
+	if value := c.Agents.Dispatch.MaxConcurrentChildren; value != nil {
+		limits.Concurrent = *value
+	}
+	if value := c.Agents.Dispatch.MaxChildrenPerRun; value != nil {
+		limits.PerRun = *value
+	}
+	if limits.Concurrent < 1 || limits.Concurrent > 3 || limits.PerRun < 1 || limits.PerRun > 5 {
+		return DispatchLimits{}, errors.New("agents.dispatch requires 1–3 concurrent children and 1–5 children per run")
+	}
+	if len(c.Agents.Children) == 0 {
+		return DispatchLimits{}, errors.New("agents.dispatch requires a configured child")
+	}
+	return limits, nil
 }
 
 type AgentConfig struct {
 	Name                string    `yaml:"name,omitempty"`
+	Description         string    `yaml:"description,omitempty"`
 	ProviderProfile     string    `yaml:"provider_profile,omitempty"`
 	Model               string    `yaml:"model,omitempty"`
 	SystemPrompt        string    `yaml:"system_prompt,omitempty"`
@@ -43,6 +72,8 @@ func (a *AgentConfig) UnmarshalYAML(node *yaml.Node) error {
 		switch key.Value {
 		case "name":
 			target = &a.Name
+		case "description":
+			target = &a.Description
 		case "provider_profile":
 			target = &a.ProviderProfile
 		case "model":
@@ -75,10 +106,10 @@ func (a *AgentConfig) UnmarshalYAML(node *yaml.Node) error {
 // policy; an empty non-nil slice allows no tools. A zero request limit uses
 // the existing runtime default.
 type ResolvedAgent struct {
-	Name, ProviderProfile, SystemPrompt string
-	LLM                                 LLM
-	AllowedTools                        []string
-	MaxProviderRequests                 int
+	Name, Description, ProviderProfile, SystemPrompt string
+	LLM                                              LLM
+	AllowedTools                                     []string
+	MaxProviderRequests                              int
 }
 
 func (c Config) ResolveOrchestrator() (*ResolvedAgent, error) {
@@ -134,7 +165,10 @@ func (c Config) resolveAgent(id string, input AgentConfig, child bool) (Resolved
 	if err := provider.Validate(); err != nil {
 		return ResolvedAgent{}, err
 	}
-	result := ResolvedAgent{Name: input.Name, ProviderProfile: profile, LLM: provider, SystemPrompt: input.SystemPrompt}
+	if len(input.Description) > 240 || strings.ContainsAny(input.Description, "\r\n") {
+		return ResolvedAgent{}, errors.New("agent description must be a single line of at most 240 bytes")
+	}
+	result := ResolvedAgent{Name: input.Name, Description: input.Description, ProviderProfile: profile, LLM: provider, SystemPrompt: input.SystemPrompt}
 	if result.Name == "" {
 		result.Name = id
 	}
@@ -162,6 +196,9 @@ func (c Config) resolveAgent(id string, input AgentConfig, child bool) (Resolved
 }
 
 func (c Config) validateAgents() error {
+	if _, err := c.ResolveDispatch(); err != nil {
+		return err
+	}
 	for _, name := range slices.Sorted(maps.Keys(c.ProviderProfiles)) {
 		if !permissions.ValidToolName(name) || strings.EqualFold(name, "default") {
 			return errors.New("invalid or reserved provider profile name")

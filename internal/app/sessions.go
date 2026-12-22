@@ -32,7 +32,7 @@ func (s *RunService) RunSession(ctx context.Context, store sessions.Store, name,
 	if err != nil {
 		return llm.Response{}, err
 	}
-	response, turn, err := s.agent.Continue(ctx, history, message)
+	response, turn, err := s.Continue(ctx, history, message)
 	if err != nil {
 		return llm.Response{}, err
 	}

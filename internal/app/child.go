@@ -52,12 +52,18 @@ const childInstructions = "You are a Boba agent. Work on the assigned task using
 // ExecuteChild synchronously runs one configured child with an empty history.
 // The service read lock protects shared tools against refresh and shutdown.
 func (s *RunService) ExecuteChild(ctx context.Context, id string, task ChildTask) ChildResult {
-	result := ChildResult{Status: ChildFailed}
 	if err := ctx.Err(); err != nil {
-		return childRunError(result, err)
+		return childRunError(ChildResult{Status: ChildFailed}, err)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.executeChild(ctx, id, task, nil)
+}
+
+// executeChild requires the service owner's read lease, held by either the
+// direct caller or the parent turn while its spawn tool drains the batch.
+func (s *RunService) executeChild(ctx context.Context, id string, task ChildTask, dispatch *dispatchRun) ChildResult {
+	result := ChildResult{Status: ChildFailed}
 	if s.closed || s.application == nil || s.childDeps == nil {
 		return result.failure("runtime_unavailable", "Child execution is unavailable on this run service.")
 	}
@@ -85,8 +91,12 @@ func (s *RunService) ExecuteChild(ctx context.Context, id string, task ChildTask
 	registry := s.registry.Restricted(names)
 	// Apply the global policy, independently of the orchestrator allowlist.
 	policy := restrictAgentTools(a.policy, names)
+	approval := s.childDeps.approval
+	if dispatch != nil && approval != nil {
+		approval = dispatch.owner.serializeApproval(approval)
+	}
 	executor, err := tools.NewExecutor(registry, a.logger, tools.DefaultTimeout, tools.Authorization{
-		Policy: policy, Approval: s.childDeps.approval, Preview: a.previewForRegistry(registry),
+		Policy: policy, Approval: approval, Preview: a.previewForRegistry(registry),
 	})
 	if err != nil {
 		return childRunError(result, err)
@@ -105,8 +115,8 @@ func (s *RunService) ExecuteChild(ctx context.Context, id string, task ChildTask
 	encoded, _ := json.Marshal(key)
 	escapedKey := string(encoded[1 : len(encoded)-1])
 	secrets := strings.NewReplacer(key, "[REDACTED]", escapedKey, "[REDACTED]")
-	engine, err := agent.New(childProvider{provider, &result.ProviderRequests, key, escapedKey}, policyDefinitions{registry, policy},
-		childExecutor{executor, &result.ToolAttempts, secrets}, profile.LLM.Model, a.logger, options...)
+	engine, err := agent.New(childProvider{provider, &result.ProviderRequests, key, escapedKey, dispatch}, policyDefinitions{registry, policy},
+		childExecutor{executor, &result.ToolAttempts, secrets, dispatch}, profile.LLM.Model, a.logger, options...)
 	if err != nil {
 		return childRunError(result, err)
 	}
@@ -136,9 +146,15 @@ type childProvider struct {
 	llm.Provider
 	requests        *int
 	key, escapedKey string
+	dispatch        *dispatchRun
 }
 
 func (p childProvider) Complete(ctx context.Context, req llm.Request) (llm.Response, error) {
+	if p.dispatch != nil {
+		if err := p.dispatch.take(ctx, true); err != nil {
+			return llm.Response{}, err
+		}
+	}
 	(*p.requests)++
 	reply, err := p.Provider.Complete(ctx, req)
 	if err != nil {
@@ -162,9 +178,15 @@ type childExecutor struct {
 	*tools.Executor
 	attempts *int
 	redact   *strings.Replacer
+	dispatch *dispatchRun
 }
 
 func (e childExecutor) Execute(ctx context.Context, call llm.ToolCall) (string, error) {
+	if e.dispatch != nil {
+		if err := e.dispatch.take(ctx, false); err != nil {
+			return "", err
+		}
+	}
 	(*e.attempts)++
 	output, err := e.Executor.Execute(ctx, call)
 	if err != nil {
@@ -188,6 +210,8 @@ func childRunError(r ChildResult, err error) ChildResult {
 		return r.failure("deadline_exceeded", "Child execution or its provider request reached a deadline.")
 	case errors.Is(err, agent.ErrLimit):
 		return r.failure("execution_limit", "The child exhausted an execution budget.")
+	case errors.Is(err, errDispatchBudget):
+		return r.failure("aggregate_limit", "The parent exhausted its aggregate child budget.")
 	case errors.Is(err, llm.ErrAuthentication):
 		return r.failure("provider_authentication", "Check the child provider credential and account access.")
 	case errors.Is(err, llm.ErrRateLimited):

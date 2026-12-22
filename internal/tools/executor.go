@@ -6,12 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"boba/internal/llm"
 	"boba/internal/permissions"
-	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 const (
@@ -30,6 +28,8 @@ var (
 	ErrUnknownTool = errors.New("unknown or invalid tool name")
 	// ErrInvalidArguments identifies syntax, size, and schema errors.
 	ErrInvalidArguments = errors.New("invalid tool arguments")
+	// ErrMalformedArguments identifies arguments unsafe to replay verbatim.
+	ErrMalformedArguments = fmt.Errorf("%w: expected one unambiguous JSON value", ErrInvalidArguments)
 	// ErrToolFailed identifies an ordinary execution failure.
 	ErrToolFailed = errors.New("tool execution failed")
 	// ErrToolTimeout identifies a tool deadline reached before the run deadline.
@@ -85,14 +85,12 @@ func (e *Executor) Execute(ctx context.Context, call llm.ToolCall) (result strin
 	if len(call.Arguments) > MaxArgumentBytes {
 		return "", fmt.Errorf("%w: input exceeds 64 KiB", ErrInvalidArguments)
 	}
-	// Freeze the input once. Neither the preview nor the handler can mutate it.
-	snapshot := string(call.Arguments)
-	if !json.Valid([]byte(snapshot)) {
-		return "", fmt.Errorf("%w: expected valid JSON", ErrInvalidArguments)
-	}
-	value, err := jsonschema.UnmarshalJSON(strings.NewReader(snapshot))
+	value, snapshot, err := canonicalArguments(call.Arguments)
 	if err != nil {
-		return "", fmt.Errorf("%w: expected valid JSON", ErrInvalidArguments)
+		return "", ErrMalformedArguments
+	}
+	if len(snapshot) > MaxArgumentBytes {
+		return "", fmt.Errorf("%w: canonical input exceeds 64 KiB", ErrInvalidArguments)
 	}
 	if err := entry.validate(value); err != nil {
 		return "", fmt.Errorf("%w: input does not match the tool schema", ErrInvalidArguments)

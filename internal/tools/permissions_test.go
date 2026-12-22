@@ -182,7 +182,7 @@ func TestApprovedSnapshotExecutesOnceAndCannotBeSubstituted(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	input := json.RawMessage(validArguments)
+	input := json.RawMessage(` { "items" : [ { "\u0063ount" : 1 } ] } `)
 	policy, err := permissions.NewPolicy(permissions.Config{Tools: map[string]permissions.Decision{"fake": permissions.RequireApproval}})
 	if err != nil {
 		t.Fatal(err)
@@ -206,6 +206,22 @@ func TestApprovedSnapshotExecutesOnceAndCannotBeSubstituted(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		`{"tasks":[{"agent_id":"reviewer","task":"hidden","context":"private-fixture"}],"tasks":[{"agent_id":"reviewer","task":"visible"}]}`,
+		`{"items":[{"count":1,"\u0063ount":2}]}`,
+		`{"items":[{"count":1}],"items":[{"count":2}]}`,
+		`{"items":[{"count":1,"nested":{"reference":"a","reference":"b"}}]}`,
+		`{"items":[{"count":1}],}`,
+		`{"items":[{"count":1}]} true`,
+	} {
+		_, err := e.Execute(t.Context(), llm.ToolCall{ID: "bad", Name: "fake", Arguments: json.RawMessage(raw)})
+		if !errors.Is(err, ErrMalformedArguments) || strings.Contains(err.Error(), "private-fixture") {
+			t.Fatalf("malformed argument was not safely rejected: %v", err)
+		}
+	}
+	if executions != 0 || prompts != 0 {
+		t.Fatal("ambiguous arguments reached preview, approval, or execution")
 	}
 	if _, err := e.Execute(context.Background(), llm.ToolCall{ID: "one", Name: "fake", Arguments: input}); err != nil {
 		t.Fatal(err)

@@ -51,6 +51,7 @@ type Application struct {
 	radarCapture      events.CaptureOptions
 	orchestrator      *config.ResolvedAgent
 	children          map[string]config.ResolvedAgent
+	dispatch          config.DispatchLimits
 }
 
 type Option func(*Application)
@@ -144,7 +145,11 @@ func New(cfg config.Config, logOutput io.Writer, options ...Option) (*Applicatio
 	if err != nil {
 		return nil, err
 	}
-	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: codingApprovalPolicy{effectivePolicy}, selector: selector, githubConfig: cfg.Integrations.GitHub, customStore: store, radarEvents: cfg.Radar, orchestrator: orchestrator, children: children}
+	dispatch, err := cfg.ResolveDispatch()
+	if err != nil {
+		return nil, err
+	}
+	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: codingApprovalPolicy{effectivePolicy}, selector: selector, githubConfig: cfg.Integrations.GitHub, customStore: store, radarEvents: cfg.Radar, orchestrator: orchestrator, children: children, dispatch: dispatch}
 	a.codingEnabled = cfg.Workspace.Filesystem.Enabled && codingToolsEnabled(rules)
 	if active := a.OrchestratorLLM(cfg.LLM); active != nil {
 		a.radarCapture.ProviderKeyEnv = active.APIKeyEnv
@@ -270,6 +275,17 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 	if instructions != "" {
 		options = append(options, agent.WithSystemInstruction(instructions))
 	}
+	var dispatcher *childDispatcher
+	if a.dispatch.Concurrent != 0 {
+		dispatcher = &childDispatcher{limits: a.dispatch, capabilities: childCapabilities(a.children, key), parentKey: key,
+			slots: make(chan struct{}, a.dispatch.Concurrent), approval: make(chan struct{}, 1)}
+		if err := registry.Register(dispatcher); err != nil {
+			_ = custom.Close()
+			_ = manager.Close()
+			return nil, err
+		}
+		options = append(options, agent.WithToolRunState(func() any { return &dispatchRun{owner: dispatcher} }))
+	}
 	service, err := newRunService(provider, model, a.logger, registry, tools.Authorization{
 		Policy: policy, Approval: approval, Preview: a.previewForRegistry(registry),
 	}, options...)
@@ -287,6 +303,9 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 	service.customStore = a.customStore
 	service.radarEvents = a.radarEvents
 	service.radarCapture = a.radarCapture
+	if dispatcher != nil {
+		dispatcher.service = service
+	}
 	return service, nil
 }
 
