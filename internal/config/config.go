@@ -79,8 +79,10 @@ func (c *LLM) Validate() error {
 	if c == nil {
 		return fmt.Errorf("LLM configuration is missing; use --config with an llm section")
 	}
-	if c.Provider != "openai-compatible" {
-		return fmt.Errorf("llm.provider must be openai-compatible")
+	switch c.Provider {
+	case "openai-compatible", "groq", "openrouter":
+	default:
+		return fmt.Errorf("llm.provider must be openai-compatible, groq, or openrouter")
 	}
 	u, err := url.Parse(c.BaseURL)
 	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(c.BaseURL, "#") || u.Opaque != "" {

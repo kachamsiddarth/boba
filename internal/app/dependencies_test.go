@@ -65,8 +65,23 @@ func TestProviderConstruction(t *testing.T) {
 	}, nil, nil); !errors.Is(err, llm.ErrAuthentication) || !strings.Contains(err.Error(), "BOBA_TEST_KEY") {
 		t.Fatalf("error = %v", err)
 	}
-	if _, err := application.BuildRunService(cfg, func(string) string { return "credential-sentinel" }, nil, nil); err != nil {
-		t.Fatal(err)
+	for _, provider := range []string{"openai-compatible", "groq", "openrouter"} {
+		t.Run(provider, func(t *testing.T) {
+			cfg.Provider = provider
+			if provider == "openrouter" {
+				cfg.BaseURL, cfg.APIKeyEnv = "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"
+			}
+			service, err := application.BuildRunService(cfg, func(name string) string {
+				if name != cfg.APIKeyEnv {
+					t.Fatalf("unexpected credential lookup: %s", name)
+				}
+				return "credential-sentinel"
+			}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer service.Close()
+		})
 	}
 }
 

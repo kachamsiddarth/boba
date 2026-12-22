@@ -101,12 +101,14 @@ func decodeMessage(wire chatMessage) (llm.Message, *llm.ProviderError) {
 }
 
 type chatChoice struct {
-	Message      chatMessage `json:"message"`
-	FinishReason string      `json:"finish_reason"`
+	Message      chatMessage   `json:"message"`
+	FinishReason string        `json:"finish_reason"`
+	Error        *errorDetails `json:"error"`
 }
 
 type chatResponse struct {
-	Choices []chatChoice `json:"choices"`
+	Choices []chatChoice  `json:"choices"`
+	Error   *errorDetails `json:"error"`
 	Usage   struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`

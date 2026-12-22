@@ -202,10 +202,16 @@ func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, e
 		}
 		return reject("malformed response JSON or unsupported field types", trace)
 	}
+	if result.Error != nil {
+		return c.embeddedError(ctx, req.Tools, resp, result.Error, nil)
+	}
 	if len(result.Choices) == 0 {
 		return reject("response has no choices", failureTrace{stage: "response_message", parseFailed: true})
 	}
 	choice := result.Choices[0]
+	if choice.Error != nil || choice.FinishReason == "error" {
+		return c.embeddedError(ctx, req.Tools, resp, choice.Error, &choice)
+	}
 	message, decodeErr := decodeMessage(choice.Message)
 	if decodeErr != nil {
 		decodeErr.StatusCode = resp.StatusCode
@@ -235,6 +241,25 @@ func (c *Client) Complete(ctx context.Context, req llm.Request) (llm.Response, e
 		FinishReason: choice.FinishReason,
 		Usage:        llm.Usage{PromptTokens: result.Usage.PromptTokens, CompletionTokens: result.Usage.CompletionTokens, TotalTokens: result.Usage.TotalTokens},
 	}, nil
+}
+
+func (c *Client) embeddedError(ctx context.Context, tools []llm.ToolDefinition, resp *http.Response, details *errorDetails, choice *chatChoice) (llm.Response, error) {
+	err := &llm.ProviderError{Category: llm.ErrProvider, Message: "the provider reported an error inside the completion; check model availability or try again later"}
+	trace := failureTrace{stage: "response_error", choice: choice}
+	if details != nil {
+		// Only recognized status codes influence classification. The transport
+		// status stays 2xx, and this path never enters the HTTP retry loop.
+		switch status, _ := strconv.Atoi(details.code()); status {
+		case 400, 401, 402, 403, 404, 429, 500, 502, 503, 504:
+			delay, _ := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			err = c.statusError(status, *details, resp.Header, delay)
+		}
+		trace = errorTrace(*details, false)
+		trace.stage, trace.choice = "response_error", choice
+	}
+	err.StatusCode = resp.StatusCode
+	c.logFailure(ctx, tools, resp, err, trace)
+	return llm.Response{}, err
 }
 
 func invalid(message string) error {
@@ -272,7 +297,7 @@ func (c *Client) statusError(status int, details errorDetails, headers http.Head
 	var retryAfter time.Duration
 	switch {
 	case status == 400:
-		switch strings.ToLower(details.Code) {
+		switch strings.ToLower(details.code()) {
 		case "invalid_api_key", "incorrect_api_key", "authentication_error", "unauthorized":
 			category = llm.ErrAuthentication
 			message = "check the configured API key and account permissions"
@@ -293,6 +318,10 @@ func (c *Client) statusError(status int, details errorDetails, headers http.Head
 	case status == 401 || status == 403:
 		category = llm.ErrAuthentication
 		message = "check the configured API key and account or model permissions"
+	case status == 402:
+		message = "check the provider credit balance, API key spending limit, or account billing"
+	case status == 404:
+		message = "check the model slug, provider endpoint, and whether the model has a route that supports the requested tools"
 	case status == 429:
 		category = llm.ErrRateLimited
 	case status >= 500 && status <= 599:
@@ -322,7 +351,7 @@ func (c *Client) statusError(status int, details errorDetails, headers http.Head
 // invalidRequestDiagnostic extracts only recognized error codes. Provider
 // messages are arbitrary text and can echo prompts, arguments, or credentials.
 func invalidRequestDiagnostic(details errorDetails) string {
-	switch strings.ToLower(details.Code) {
+	switch strings.ToLower(details.code()) {
 	case "context_length_exceeded", "maximum_context_length_exceeded":
 		return "the request exceeds the model context limit; shorten the conversation or reduce the context budget"
 	case "model_not_found", "model_decommissioned":
@@ -336,10 +365,22 @@ func invalidRequestDiagnostic(details errorDetails) string {
 }
 
 type errorDetails struct {
-	Code             string           `json:"code"`
+	Code             json.RawMessage  `json:"code"`
 	Type             string           `json:"type"`
 	Message          string           `json:"message"`
 	FailedGeneration *json.RawMessage `json:"failed_generation"`
+}
+
+func (e errorDetails) code() string {
+	var name string
+	if json.Unmarshal(e.Code, &name) == nil {
+		return name
+	}
+	var number int
+	if json.Unmarshal(e.Code, &number) == nil {
+		return strconv.Itoa(number)
+	}
+	return ""
 }
 
 func providerErrorDetails(body []byte) (errorDetails, bool) {
@@ -382,7 +423,7 @@ func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
 }
 
 func usageQuotaExhausted(details errorDetails) bool {
-	switch strings.ToLower(details.Code) {
+	switch strings.ToLower(details.code()) {
 	case "insufficient_quota", "credit_balance_exhausted", "organization_spend_limit_exceeded",
 		"project_spend_limit_exceeded", "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded":
 		return true
