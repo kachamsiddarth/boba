@@ -96,6 +96,29 @@ Use HTTPS for hosted providers and HTTP only for trusted local development.
 itself. `timeout` is a positive Go duration and defaults to `60s` when omitted.
 The provider, URL, model, and environment-variable name have no defaults.
 
+### Agent and provider profiles
+
+Existing `llm` configurations work unchanged. To share a provider connection
+across agent profiles, add named entries under `provider_profiles` using the
+same fields as `llm`. The top-level `llm` block is the reserved `default`
+profile. An agent uses `default` unless it selects a named `provider_profile`.
+A named orchestrator profile can be used without a top-level `llm` block.
+
+Use `agents.orchestrator` to configure the main agent for both `run` and
+`tui`. Its optional `model` overrides the profile's model. A
+`system_prompt` adds to Boba's coding instructions when coding mode is active.
+`max_provider_requests` accepts 1–12 requests per run. Omit it for the existing
+defaults of 8 requests, or 12 in coding mode.
+
+An omitted orchestrator `allowed_tools` list preserves the existing
+permissions. An explicit `[]` disables its tools. A list of exact tool names
+can only narrow access. Workspace settings, permission denials and approval
+requirements still apply. Each entry in `agents.children` requires an explicit
+`allowed_tools` list, which can be empty. Child profiles can be validated
+and saved, but cannot be invoked in this release.
+
+See the commented profiles in [the example YAML](configs/boba.example.yaml).
+
 The `llm` section is optional for help and version. `run` requires a valid
 section and a nonempty API key. Version validates supplied configuration but
 does not read the key; help skips configuration loading entirely.

@@ -12,6 +12,29 @@ llm:
    api_key_env: OPENROUTER_API_KEY
    timeout: 60s
 
+# Optional provider and agent profiles. The top-level llm block is the
+# reserved default profile. Children are configuration only.
+# provider_profiles:
+#   router:
+#     provider: openrouter
+#     base_url: https://openrouter.ai/api/v1
+#     model: YOUR_OPENROUTER_MODEL
+#     api_key_env: OPENROUTER_API_KEY
+#     timeout: 60s
+# agents:
+#   orchestrator:
+#     name: mom
+#     provider_profile: router
+#     model: YOUR_ORCHESTRATOR_MODEL
+#     system_prompt: "Summarize the results of the user's work."
+#     max_provider_requests: 8
+#   children:
+#     reviewer:
+#       provider_profile: router
+#       system_prompt: "Review the assigned changes."
+#       allowed_tools: [read_file, git_diff]
+#       max_provider_requests: 6
+
 # Optional workspace tools
 workspace:
   root: ..

@@ -16,14 +16,16 @@ import (
 )
 
 type Config struct {
-	Logging      Logging             `yaml:"logging"`
-	LLM          *LLM                `yaml:"llm,omitempty"`
-	Workspace    Workspace           `yaml:"workspace,omitempty"`
-	Permissions  *permissions.Config `yaml:"-"`
-	Storage      Storage             `yaml:"storage,omitempty"`
-	Context      *Context            `yaml:"-"`
-	Integrations Integrations        `yaml:"-"`
-	Radar        Radar               `yaml:"radar,omitempty"`
+	Logging          Logging             `yaml:"logging"`
+	LLM              *LLM                `yaml:"llm,omitempty"`
+	ProviderProfiles map[string]LLM      `yaml:"provider_profiles,omitempty"`
+	Agents           *AgentsConfig       `yaml:"agents,omitempty"`
+	Workspace        Workspace           `yaml:"workspace,omitempty"`
+	Permissions      *permissions.Config `yaml:"-"`
+	Storage          Storage             `yaml:"storage,omitempty"`
+	Context          *Context            `yaml:"-"`
+	Integrations     Integrations        `yaml:"-"`
+	Radar            Radar               `yaml:"radar,omitempty"`
 }
 
 // Workspace controls explicit access to local project data.
@@ -76,6 +78,10 @@ type LLM struct {
 }
 
 func (c *LLM) Validate() error {
+	return c.validate(true)
+}
+
+func (c *LLM) validate(requireModel bool) error {
 	if c == nil {
 		return fmt.Errorf("LLM configuration is missing; use --config with an llm section")
 	}
@@ -88,7 +94,7 @@ func (c *LLM) Validate() error {
 	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(c.BaseURL, "#") || u.Opaque != "" {
 		return fmt.Errorf("llm.base_url must be HTTP(S), without credentials, query, or fragment")
 	}
-	if strings.TrimSpace(c.Model) == "" {
+	if requireModel && strings.TrimSpace(c.Model) == "" {
 		return fmt.Errorf("llm.model is required")
 	}
 	if c.ContextWindowTokens < 0 {
@@ -177,6 +183,12 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 	if cfg.LLM != nil && cfg.LLM.Timeout == "" {
 		cfg.LLM.Timeout = "60s"
 	}
+	for name, profile := range cfg.ProviderProfiles {
+		if profile.Timeout == "" {
+			profile.Timeout = "60s"
+			cfg.ProviderProfiles[name] = profile
+		}
+	}
 	if cfg.Workspace.Root != "" && !filepath.IsAbs(cfg.Workspace.Root) {
 		if strings.TrimSpace(cfg.Workspace.Root) == "" || filepath.VolumeName(cfg.Workspace.Root) != "" || strings.HasPrefix(cfg.Workspace.Root, "\\") {
 			return Config{}, errors.New("workspace.root must be an absolute path or a path relative to the configuration file")
@@ -226,9 +238,12 @@ func (c Config) Validate() error {
 			return errors.New("workspace.root is required for workspace tools and must not be blank")
 		}
 		if c.LLM != nil {
-			return c.LLM.Validate()
+			legacy := c.Agents == nil || c.Agents.Orchestrator == nil
+			if err := c.LLM.validate(legacy); err != nil {
+				return err
+			}
 		}
-		return nil
+		return c.validateAgents()
 	default:
 		return fmt.Errorf("invalid logging.level: use debug, info, warn, or error")
 	}
