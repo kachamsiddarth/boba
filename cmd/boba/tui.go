@@ -90,14 +90,12 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 					return application.NewRadarIndexer(ctx, roots)
 				}
 			}
-			if cfg.LLM != nil {
-				settings.Model, settings.Provider, settings.Timeout = cfg.LLM.Model, cfg.LLM.Provider, cfg.LLM.Timeout
-				settings.ContextWindowTokens = cfg.LLM.ContextWindowTokens
-				settings.ExportProviderCredential = getenv(cfg.LLM.APIKeyEnv)
-			}
 			providerEnv := ""
-			if cfg.LLM != nil {
-				providerEnv = cfg.LLM.APIKeyEnv
+			if active := application.OrchestratorLLM(cfg.LLM); active != nil {
+				settings.Model, settings.Provider, settings.Timeout = active.Model, active.Provider, active.Timeout
+				settings.ContextWindowTokens = active.ContextWindowTokens
+				providerEnv = active.APIKeyEnv
+				settings.ExportProviderCredential = getenv(providerEnv)
 			}
 			settings.Capsules = app.NewCapsuleService(providerEnv, settings.ExportProviderCredential).Execute
 			if cfg.Context != nil {

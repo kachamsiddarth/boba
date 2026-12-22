@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -47,6 +49,8 @@ type Application struct {
 	radarSidecar      *sidecar.Manager
 	radarEvents       config.Radar
 	radarCapture      events.CaptureOptions
+	orchestrator      *config.ResolvedAgent
+	children          map[string]config.ResolvedAgent
 }
 
 type Option func(*Application)
@@ -132,10 +136,18 @@ func New(cfg config.Config, logOutput io.Writer, options ...Option) (*Applicatio
 	if cfg.Permissions == nil {
 		effectivePolicy = customApprovalPolicy{policy}
 	}
-	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: codingApprovalPolicy{effectivePolicy}, selector: selector, githubConfig: cfg.Integrations.GitHub, customStore: store, radarEvents: cfg.Radar}
+	orchestrator, err := cfg.ResolveOrchestrator()
+	if err != nil {
+		return nil, err
+	}
+	children, err := cfg.ResolveChildren()
+	if err != nil {
+		return nil, err
+	}
+	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: codingApprovalPolicy{effectivePolicy}, selector: selector, githubConfig: cfg.Integrations.GitHub, customStore: store, radarEvents: cfg.Radar, orchestrator: orchestrator, children: children}
 	a.codingEnabled = cfg.Workspace.Filesystem.Enabled && codingToolsEnabled(rules)
-	if cfg.LLM != nil {
-		a.radarCapture.ProviderKeyEnv = cfg.LLM.APIKeyEnv
+	if active := a.OrchestratorLLM(cfg.LLM); active != nil {
+		a.radarCapture.ProviderKeyEnv = active.APIKeyEnv
 	}
 	for _, option := range options {
 		option(a)
@@ -149,26 +161,24 @@ func (a *Application) Version(ctx context.Context) string {
 	return Version
 }
 
-// BuildRunService is the only composition point for concrete provider adapters.
+// OrchestratorLLM returns the provider settings used by the main agent.
+func (a *Application) OrchestratorLLM(legacy *config.LLM) *config.LLM {
+	if a.orchestrator != nil {
+		effective := a.orchestrator.LLM
+		return &effective
+	}
+	if legacy == nil {
+		return nil
+	}
+	effective := *legacy
+	return &effective
+}
+
+// BuildRunService composes the existing main agent and its workspace resources.
 // Version/help never call this method and therefore never read API credentials.
 func (a *Application) BuildRunService(cfg *config.LLM, getenv func(string) string, httpClient *http.Client, approval permissions.ApprovalHandler) (*RunService, error) {
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
-	var apiKey string
-	if getenv != nil {
-		apiKey = getenv(cfg.APIKeyEnv)
-	}
-	if strings.TrimSpace(apiKey) == "" {
-		return nil, fmt.Errorf("%w: set environment variable %s", llm.ErrAuthentication, cfg.APIKeyEnv)
-	}
-	timeout, err := time.ParseDuration(cfg.Timeout)
-	if err != nil {
-		return nil, fmt.Errorf("invalid llm.timeout")
-	}
-	provider, err := openai_compatible.NewClient(openai_compatible.Config{
-		BaseURL: cfg.BaseURL, Model: cfg.Model, APIKey: apiKey, Timeout: timeout, Logger: a.logger,
-	}, httpClient)
+	cfg = a.OrchestratorLLM(cfg)
+	provider, apiKey, err := a.buildProvider(cfg, getenv, httpClient)
 	if err != nil {
 		return nil, err
 	}
@@ -177,6 +187,30 @@ func (a *Application) BuildRunService(cfg *config.LLM, getenv func(string) strin
 		service.radarCapture.ProviderKey = apiKey
 	}
 	return service, err
+}
+
+func (a *Application) buildProvider(cfg *config.LLM, getenv func(string) string, httpClient *http.Client) (llm.Provider, string, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, "", err
+	}
+	var apiKey string
+	if getenv != nil {
+		apiKey = getenv(cfg.APIKeyEnv)
+	}
+	if strings.TrimSpace(apiKey) == "" {
+		return nil, "", fmt.Errorf("%w: set environment variable %s", llm.ErrAuthentication, cfg.APIKeyEnv)
+	}
+	timeout, err := time.ParseDuration(cfg.Timeout)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid llm.timeout")
+	}
+	provider, err := openai_compatible.NewClient(openai_compatible.Config{
+		BaseURL: cfg.BaseURL, Model: cfg.Model, APIKey: apiKey, Timeout: timeout, Logger: a.logger,
+	}, httpClient)
+	if err != nil {
+		return nil, "", err
+	}
+	return provider, apiKey, nil
 }
 
 func (a *Application) newWorkspaceRunService(provider llm.Provider, model string, approval permissions.ApprovalHandler, providerKey ...string) (*RunService, error) {
@@ -197,13 +231,46 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 		_ = manager.Close()
 		return nil, err
 	}
+	for _, id := range slices.Sorted(maps.Keys(a.children)) {
+		for _, name := range a.children[id].AllowedTools {
+			if _, found := registry.Get(name); !found {
+				a.logger.Warn("child profile tool unavailable in the active registry", "child", id, "tool", name)
+			}
+		}
+	}
 	options := []agent.Option{agent.WithContextSelector(a.selector)}
+	policy := a.policy
+	instructions := ""
+	requestLimit := 0
 	if a.codingEnabled {
-		options = append(options, agent.WithProviderRequestLimit(agent.MaxCodingProviderRequests),
-			agent.WithSystemInstruction(codingInstructions))
+		requestLimit, instructions = agent.MaxCodingProviderRequests, codingInstructions
+	}
+	if profile := a.orchestrator; profile != nil {
+		if profile.MaxProviderRequests != 0 {
+			requestLimit = profile.MaxProviderRequests
+		}
+		if prompt := strings.TrimSpace(profile.SystemPrompt); prompt != "" {
+			if instructions != "" {
+				instructions += "\n\n"
+			}
+			instructions += prompt
+		}
+		if profile.AllowedTools != nil {
+			allowed := make(map[string]struct{}, len(profile.AllowedTools))
+			for _, name := range profile.AllowedTools {
+				allowed[name] = struct{}{}
+			}
+			policy = agentToolPolicy{base: policy, allowed: allowed}
+		}
+	}
+	if requestLimit != 0 {
+		options = append(options, agent.WithProviderRequestLimit(requestLimit))
+	}
+	if instructions != "" {
+		options = append(options, agent.WithSystemInstruction(instructions))
 	}
 	service, err := newRunService(provider, model, a.logger, registry, tools.Authorization{
-		Policy: a.policy, Approval: approval, Preview: a.previewForRegistry(registry),
+		Policy: policy, Approval: approval, Preview: a.previewForRegistry(registry),
 	}, options...)
 	if err != nil {
 		_ = custom.Close()
@@ -220,6 +287,21 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 	service.radarEvents = a.radarEvents
 	service.radarCapture = a.radarCapture
 	return service, nil
+}
+
+type agentToolPolicy struct {
+	base    permissions.PolicyEngine
+	allowed map[string]struct{}
+}
+
+func (p agentToolPolicy) Evaluate(ctx context.Context, req permissions.Request) (permissions.Decision, error) {
+	if err := ctx.Err(); err != nil {
+		return permissions.Deny, err
+	}
+	if _, ok := p.allowed[req.Tool]; !ok {
+		return permissions.Deny, nil
+	}
+	return p.base.Evaluate(ctx, req)
 }
 
 func (a *Application) builtinRegistry(providerKey string) (*tools.Registry, error) {
