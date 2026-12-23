@@ -119,6 +119,8 @@ func (s *RunService) Run(ctx context.Context, message string) (llm.Response, err
 	if s.closed {
 		return llm.Response{}, errors.New("run service closed")
 	}
+	ctx, flush := s.traceContext(ctx)
+	defer flush()
 	return s.agent.Run(ctx, message)
 }
 
@@ -134,6 +136,8 @@ func (s *RunService) ContinueWithReference(ctx context.Context, history []llm.Me
 	if s.closed {
 		return llm.Response{}, nil, errors.New("run service closed")
 	}
+	ctx, flush := s.traceContext(ctx)
+	defer flush()
 	return s.agent.ContinueWithReference(ctx, history, message, reference)
 }
 
@@ -144,6 +148,8 @@ func (s *RunService) Resume(ctx context.Context, paused *agent.PausedTurn) (llm.
 	if s.closed {
 		return llm.Response{}, nil, errors.New("run service closed")
 	}
+	ctx, flush := s.traceContext(ctx)
+	defer flush()
 	return s.agent.Resume(ctx, paused)
 }
 
@@ -188,5 +194,19 @@ func (e observedExecutor) Execute(ctx context.Context, call llm.ToolCall) (strin
 	if notify, ok := ctx.Value(toolObserverKey{}).(func(string)); ok && notify != nil {
 		notify(call.Name)
 	}
-	return e.Executor.Execute(ctx, call)
+	trace := traceFrom(ctx)
+	invocation, _ := agent.ToolInvocationFromContext(ctx)
+	if _, dispatch := invocation.RunState.(*dispatchRun); trace == nil || call.Name != spawnName || !dispatch {
+		return e.Executor.Execute(ctx, call)
+	}
+	event := events.AgentTrace{ExecutionID: invocation.RunID, BatchID: invocation.CallFingerprint,
+		AgentID: "orchestrator", Role: "mom", Stage: "delegation_requested"}
+	trace.emit(event)
+	result, err := e.Executor.Execute(ctx, call)
+	event.Stage = "results_returned"
+	if err != nil {
+		event.Stage = "delegation_rejected"
+	}
+	trace.emit(event)
+	return result, err
 }

@@ -63,6 +63,7 @@ type Metadata struct {
 	ExitCode   *int            `json:"exit_code,omitempty"`
 	DurationMS int64           `json:"duration_ms,omitempty"`
 	Agent      *AgentExecution `json:"agent,omitempty"`
+	Trace      *AgentTrace     `json:"trace,omitempty"`
 }
 
 type Store struct {
@@ -198,6 +199,10 @@ func digest(value string) string {
 }
 
 func (s *Store) append(ctx context.Context, repo string, batch []Event, snapshot *Snapshot) error {
+	return s.appendBatch(ctx, repo, batch, snapshot, nil)
+}
+
+func (s *Store) appendBatch(ctx context.Context, repo string, batch []Event, snapshot *Snapshot, traceCutoff *time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return ErrStore
@@ -224,6 +229,13 @@ func (s *Store) append(ctx context.Context, repo string, batch []Event, snapshot
 			return ErrStore
 		}
 	}
+	if traceCutoff != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE kind='AGENT_TRACE' AND
+ (at<? OR id IN (SELECT id FROM events WHERE kind='AGENT_TRACE' ORDER BY id DESC LIMIT -1 OFFSET 6000))`,
+			traceCutoff.UnixMilli()); err != nil {
+			return ErrStore
+		}
+	}
 	if tx.Commit() != nil {
 		return ErrStore
 	}
@@ -240,9 +252,13 @@ func (s *Store) Events(ctx context.Context, q Query) ([]Event, error) {
 	if q.Limit <= 0 || q.Limit > 100 || q.Before < 0 {
 		return nil, errors.New("invalid Radar event page")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,repo,kind,at,source,branch,commit_sha,fingerprint,data FROM events
- WHERE (?='' OR repo=?) AND (?='' OR kind=?) AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?`,
-		q.Repo, q.Repo, q.Kind, q.Kind, q.Before, q.Before, q.Limit)
+	return s.readEvents(ctx, `SELECT id,repo,kind,at,source,branch,commit_sha,fingerprint,data FROM events
+ WHERE (?='' OR repo=?) AND (?='' OR kind=?) AND (kind<>'AGENT_TRACE' OR ?='AGENT_TRACE') AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?`,
+		q.Repo, q.Repo, q.Kind, q.Kind, q.Kind, q.Before, q.Before, q.Limit)
+}
+
+func (s *Store) readEvents(ctx context.Context, query string, args ...any) ([]Event, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, ErrStore
 	}
@@ -277,7 +293,7 @@ func (s *Store) prune(ctx context.Context, retention time.Duration) error {
 			return ErrStore
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id DESC LIMIT -1 OFFSET 12000)`); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE id IN (SELECT id FROM events WHERE kind<>'AGENT_TRACE' ORDER BY id DESC LIMIT -1 OFFSET 12000)`); err != nil {
 		return ErrStore
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM findings WHERE id IN (SELECT id FROM findings ORDER BY at DESC,id LIMIT -1 OFFSET 2000)`); err != nil {

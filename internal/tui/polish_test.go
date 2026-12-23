@@ -34,20 +34,20 @@ func TestConversationViewportFollowsOnlyAtBottom(t *testing.T) {
 	if m.conversation.top <= top {
 		t.Fatal("PageDown did not advance")
 	}
-	m.key(tea.KeyPressMsg{Code: tea.KeyHome})
+	m.key(tea.KeyPressMsg{Code: tea.KeyHome, Mod: tea.ModCtrl})
 	m.key(tea.KeyPressMsg{Code: tea.KeyDown})
-	if !m.browsing || m.conversation.top != 1 {
-		t.Fatal("Home/Down did not navigate history")
-	}
-	m.key(tea.KeyPressMsg{Code: tea.KeyUp})
 	if m.conversation.top != 0 {
-		t.Fatal("Up did not scroll one line")
+		t.Fatal("prompt navigation moved the transcript")
+	}
+	m.key(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	if m.conversation.top != 0 {
+		t.Fatal("Page Up did not preserve the top boundary")
 	}
 	m.Update(tea.WindowSizeMsg{Width: 39, Height: 9})
 	if !strings.Contains(m.View().Content, "message 00") {
 		t.Fatal("resize lost the viewport position")
 	}
-	m.key(tea.KeyPressMsg{Code: tea.KeyEnd})
+	m.key(tea.KeyPressMsg{Code: tea.KeyEnd, Mod: tea.ModCtrl})
 	if !m.conversation.atBottom() || !strings.Contains(m.View().Content, "new message") {
 		t.Fatal("End did not return to the latest entry")
 	}
@@ -99,7 +99,7 @@ func TestLongResponseNavigation(t *testing.T) {
 	if view := ansi.Strip(m.View().Content); strings.Contains(view, "Latest response") || !strings.Contains(view, "More below") {
 		t.Fatal("PageUp did not reveal earlier output")
 	}
-	m.key(tea.KeyPressMsg{Code: tea.KeyHome})
+	m.key(tea.KeyPressMsg{Code: tea.KeyHome, Mod: tea.ModCtrl})
 	if !strings.Contains(m.View().Content, "Earlier prompt") {
 		t.Fatal("Home did not reach the beginning")
 	}
@@ -147,7 +147,7 @@ func TestMultilineEditorAndFailedSubmit(t *testing.T) {
 	if got := string(m.input); got != "line one\nline two\nline three" || len(m.entries) != 0 {
 		t.Fatalf("multiline editing sent or changed the draft: %q", got)
 	}
-	m.key(tea.KeyPressMsg{Code: tea.KeyUp})
+	m.key(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModAlt})
 	m.key(tea.KeyPressMsg{Code: tea.KeyHome})
 	m.key(tea.KeyPressMsg{Text: "> "})
 	want := "line one\n> line two\nline three"

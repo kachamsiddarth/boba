@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -219,6 +220,11 @@ func (d *childDispatcher) Preview(snapshot string) (permissions.Preview, error) 
 		return permissions.Preview{}, err
 	}
 	preview := permissions.Preview{Operation: "Share each task and reference below with its destination. Children can use their approved tools."}
+	if len(tasks) > 1 && d.limits.Concurrent > 1 {
+		preview.Operation += fmt.Sprintf(" Up to %d assignments can run in parallel.", min(len(tasks), d.limits.Concurrent))
+	} else {
+		preview.Operation += " Assignments run one at a time."
+	}
 	if d.service.childDeps == nil {
 		return permissions.Preview{}, errors.New("child runtime unavailable")
 	}
@@ -278,19 +284,28 @@ func (d *childDispatcher) Execute(ctx context.Context, raw json.RawMessage) (str
 		return "", tools.ErrInvalidArguments
 	}
 	results := make([]dispatchResult, len(tasks))
+	trace := traceFrom(ctx)
+	batch := events.AgentTrace{ExecutionID: invocation.RunID, BatchID: invocation.CallFingerprint,
+		Role: "mom", AgentID: "orchestrator"}
+	started := time.Now()
 	var workers sync.WaitGroup
 	for i, task := range tasks {
+		assignment := events.AgentTrace{ExecutionID: invocation.RunID, BatchID: invocation.CallFingerprint,
+			Role: "child", AgentID: "unknown", Assignment: i + 1}
 		reject := func(code string) {
 			id := ""
 			if permissions.ValidToolName(task.AgentID) {
 				id = task.AgentID
 			}
 			results[i] = dispatchResult{Index: i, AgentID: id, Status: "rejected", ErrorCode: code}
+			assignment.Stage = "assignment_rejected"
+			trace.emit(assignment)
 		}
 		if _, exists := d.service.application.children[task.AgentID]; !exists {
 			reject("unknown_child")
 			continue
 		}
+		assignment.AgentID = task.AgentID
 		if !validAssignment(task) {
 			reject("invalid_assignment")
 			continue
@@ -299,11 +314,19 @@ func (d *childDispatcher) Execute(ctx context.Context, raw json.RawMessage) (str
 			reject(code)
 			continue
 		}
+		if trace != nil {
+			assignment.ChildExecutionID = rand.Text()
+			assignment.TaskBytes, assignment.ReferenceBytes = len(task.Task), len(task.Reference)
+			assignment.Stage = "assignment_admitted"
+			trace.emit(assignment)
+		}
 		select {
 		case d.slots <- struct{}{}:
 		case <-ctx.Done():
 			run.finish(false)
 			results[i] = dispatchReply(i, task.AgentID, childRunError(ChildResult{Status: ChildFailed}, ctx.Err()))
+			assignment.Stage = string(results[i].Status)
+			trace.emit(assignment)
 			continue
 		}
 		run.mu.Lock()
@@ -319,13 +342,18 @@ func (d *childDispatcher) Execute(ctx context.Context, raw json.RawMessage) (str
 			}()
 			if err := ctx.Err(); err != nil {
 				results[i] = dispatchReply(i, task.AgentID, childRunError(ChildResult{Status: ChildFailed}, err))
+				assignment.Stage = string(results[i].Status)
+				trace.emit(assignment)
 				return
 			}
-			child := d.service.executeChild(ctx, task.AgentID, ChildTask{Prompt: task.Task, Reference: task.Reference}, run)
+			child := d.service.executeTracedChild(ctx, task.AgentID, ChildTask{Prompt: task.Task, Reference: task.Reference}, run, assignment)
 			results[i] = dispatchReply(i, task.AgentID, child)
 		})
 	}
 	workers.Wait()
+	batch.Stage, batch.ElapsedMS = "batch_completed", time.Since(started).Milliseconds()
+	run.traceUsage(&batch)
+	trace.emit(batch)
 	output, err := json.Marshal(struct {
 		Invocation string           `json:"invocation"`
 		Results    []dispatchResult `json:"results"`

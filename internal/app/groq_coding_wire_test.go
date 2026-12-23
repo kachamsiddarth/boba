@@ -36,17 +36,34 @@ func TestGroqFirstCodingRequestWithAllAvailableSchemas(t *testing.T) {
 			configHome := t.TempDir()
 			t.Setenv("APPDATA", configHome)
 			t.Setenv("XDG_CONFIG_HOME", configHome)
-			cfg, err := config.Load("../../configs/boba.yaml", nil, "")
-			if err != nil {
-				t.Fatal(err)
-			}
+			// The wire fixture expects only the built-in coding instructions.
+			// A workspace config can add an orchestrator prompt or change tool availability.
+			cfg := config.Default()
 			cfg.Logging.Level = "debug"
-			cfg.Workspace.Root = t.TempDir()
-			if _, err := exec.LookPath("git"); err != nil {
-				cfg.Workspace.Git.Enabled = false
+			_, gitErr := exec.LookPath("git")
+			cfg.Workspace = config.Workspace{
+				Root:       t.TempDir(),
+				Filesystem: config.Category{Enabled: true},
+				Git:        config.Category{Enabled: gitErr == nil},
 			}
+			cfg.Permissions = &permissions.Config{Tools: map[string]permissions.Decision{
+				"calculator":       permissions.RequireApproval,
+				"list_directory":   permissions.Allow,
+				"read_file":        permissions.Allow,
+				"file_info":        permissions.Allow,
+				"search_files":     permissions.Allow,
+				"write_file":       permissions.RequireApproval,
+				"create_directory": permissions.RequireApproval,
+				"edit_file":        permissions.RequireApproval,
+				"run_tests":        permissions.RequireApproval,
+				"run_build":        permissions.RequireApproval,
+				"run_command":      permissions.RequireApproval,
+				"git_status":       permissions.Allow,
+				"git_branches":     permissions.Allow,
+				"git_log":          permissions.Allow,
+				"git_diff":         permissions.Allow,
+			}}
 			cfg.Integrations.GitHub.Enabled = false
-			cfg.Radar = config.Radar{}
 			cfg.LLM = &config.LLM{Provider: "openai-compatible", BaseURL: "https://api.groq.com/openai/v1", Model: model, APIKeyEnv: "BOBA_TEST_KEY", Timeout: "5s"}
 			var logs bytes.Buffer
 			application, err := New(cfg, &logs)

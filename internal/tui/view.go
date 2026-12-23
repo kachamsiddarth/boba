@@ -80,9 +80,6 @@ func (m *model) header() []string {
 	if m.loading() {
 		status = "Working"
 	}
-	if m.mouseReporting {
-		status = "Mouse on · " + status
-	}
 	badge := statusStyle.Bold(true).Render(singleLine(status))
 	width := m.contentWidth()
 	cup := [3]string{"  ╷  ", "╭───╮", "╰•••╯"}
@@ -131,10 +128,8 @@ func (m *model) finishFrame(frame []string) string {
 func (m *model) View() tea.View {
 	view := tea.NewView(m.render())
 	view.AltScreen = true
+	view.MouseMode = tea.MouseModeCellMotion
 	view.BackgroundColor = lipgloss.Color(backgroundColor)
-	if m.mouseReporting {
-		view.MouseMode = tea.MouseModeCellMotion
-	}
 	return view
 }
 
@@ -208,7 +203,7 @@ func (m *model) render() string {
 	hints := "Enter send · ↑/↓ prompts · PgUp/PgDn scroll · /help"
 	switch {
 	case approving && m.approvalFits():
-		hints = "[Y] Approve   [N] Deny   [Esc] Deny"
+		hints = "↑/↓ select · Enter confirm · Esc deny · [Y] approve once"
 	case approving:
 		hints = "N / Esc deny"
 	case m.loading() && m.dividerRows() == 0:
@@ -223,8 +218,6 @@ func (m *model) render() string {
 		}
 	case !m.conversation.atBottom():
 		hints = "↓ More below · PgDn scroll · Ctrl+End latest"
-	case m.browsing:
-		hints = "Conversation · ↑/↓ and PgUp/PgDn scroll · Tab input"
 	case len(m.suggestions()) != 0:
 		hints = "↑/↓ select · Enter run · Esc dismiss"
 	case m.cancelTurn != nil:

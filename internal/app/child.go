@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"boba/internal/agent"
 	"boba/internal/contextusage"
@@ -57,7 +59,48 @@ func (s *RunService) ExecuteChild(ctx context.Context, id string, task ChildTask
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.executeChild(ctx, id, task, nil)
+	if s.closed || s.application == nil {
+		return s.executeChild(ctx, id, task, nil)
+	}
+	if _, ok := s.application.children[id]; !ok {
+		return s.executeChild(ctx, id, task, nil)
+	}
+	ctx, flush := s.traceContext(ctx)
+	defer flush()
+	return s.executeTracedChild(ctx, id, task, nil, events.AgentTrace{
+		ExecutionID: rand.Text(), AgentID: id, Role: "child",
+	})
+}
+
+func (s *RunService) executeTracedChild(ctx context.Context, id string, task ChildTask, dispatch *dispatchRun, event events.AgentTrace) (result ChildResult) {
+	trace := traceFrom(ctx)
+	if trace == nil {
+		return s.executeChild(ctx, id, task, dispatch)
+	}
+	executionID := event.ChildExecutionID
+	if executionID == "" {
+		executionID = event.ExecutionID
+	}
+	ctx = agent.WithExecutionID(ctx, executionID)
+	event.Stage = "started"
+	trace.emit(event)
+	start := time.Now()
+	result.Status = ChildFailed
+	defer func() {
+		event.Stage = string(result.Status)
+		if result.Status == ChildSucceeded {
+			event.Stage = "completed"
+		}
+		event.ElapsedMS = time.Since(start).Milliseconds()
+		event.ProviderRequests, event.ToolAttempts = result.ProviderRequests, result.ToolAttempts
+		event.ToolLimit = agent.MaxToolCalls
+		event.ProviderLimit = s.application.children[id].MaxProviderRequests
+		if event.ProviderLimit == 0 {
+			event.ProviderLimit = agent.MaxProviderRequests
+		}
+		trace.emit(event)
+	}()
+	return s.executeChild(ctx, id, task, dispatch)
 }
 
 // executeChild requires the service owner's read lease, held by either the
@@ -124,6 +167,7 @@ func (s *RunService) executeChild(ctx context.Context, id string, task ChildTask
 	// Retain cancellation, deadlines and security flags while suppressing
 	// inherited callbacks belonging to the parent conversation.
 	ctx = agent.WithToolResultObserver(ctx, nil)
+	ctx = agent.WithRunObserver(ctx, nil)
 	ctx = llm.WithRetryObserver(ctx, nil)
 	ctx = contextusage.WithObserver(ctx, nil)
 	ctx = context.WithValue(ctx, childCredentialKey{}, key)

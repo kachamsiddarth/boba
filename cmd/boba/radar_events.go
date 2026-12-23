@@ -91,7 +91,7 @@ func newRadarEventCommand(configPath *string) *cobra.Command {
 			}
 			return store.RecordCapturedExecution(ctx, repo, "TEST", "go test ./...", opts, run)
 		}})
-	for _, action := range []string{"repos", "status", "health", "stop", "pause", "resume", "events", "findings", "finding", "resolve", "dismiss", "git-on", "git-off", "execution-on", "execution-off"} {
+	for _, action := range []string{"repos", "status", "health", "stop", "pause", "resume", "events", "trace", "findings", "finding", "resolve", "dismiss", "git-on", "git-off", "execution-on", "execution-off"} {
 		root.AddCommand(&cobra.Command{Use: action, Short: "Radar event " + action,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				cfg, err := load()
@@ -109,6 +109,8 @@ func newRadarEventCommand(configPath *string) *cobra.Command {
 						fmt.Fprintln(cmd.ErrOrStderr(), "No Radar repositories matched the query.")
 					case "events", "findings":
 						fmt.Fprintf(cmd.ErrOrStderr(), "No Radar %s matched the query. Use radar health to check collection.\n", action)
+					case "trace":
+						fmt.Fprintln(cmd.ErrOrStderr(), "No agent trace events matched the execution.")
 					}
 				}
 				return err

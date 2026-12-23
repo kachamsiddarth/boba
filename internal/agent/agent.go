@@ -138,8 +138,12 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message, referen
 	if a.systemInstruction != "" {
 		history = append([]llm.Message{{Role: llm.RoleSystem, Content: a.systemInstruction}}, history...)
 	}
+	id, _ := ctx.Value(executionIDKey{}).(string)
+	if id == "" {
+		id = rand.Text()
+	}
 	state := &turnState{
-		runID:   rand.Text(),
+		runID:   id,
 		history: history, active: []llm.Message{{Role: llm.RoleUser, Content: message}},
 		reference: reference, remainingCalls: MaxToolCalls, remainingTime: RunTimeout,
 	}
@@ -149,13 +153,21 @@ func (a *Agent) run(ctx context.Context, history []llm.Message, message, referen
 	return a.continueTurn(ctx, state, turn)
 }
 
-func (a *Agent) continueTurn(ctx context.Context, state *turnState, turn *[]llm.Message) (llm.Response, error) {
+func (a *Agent) continueTurn(ctx context.Context, state *turnState, turn *[]llm.Message) (_ llm.Response, runErr error) {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, state.remainingTime)
+	resumed := state.requests != 0
+	observe := func(start bool) {
+		notifyRun(ctx, RunObservation{RunID: state.runID, Started: start, Resumed: resumed,
+			Requests: state.requests, RequestLimit: a.requestLimit, ToolAttempts: MaxToolCalls - state.remainingCalls,
+			Duration: RunTimeout - state.remainingTime, Err: runErr, ToolState: state.toolRunState})
+	}
 	defer func() {
 		cancel()
 		state.remainingTime -= time.Since(started)
+		observe(false)
 	}()
+	observe(true)
 	if state.reference != "" {
 		ctx = tools.WithRequiredApproval(ctx)
 	}
@@ -243,7 +255,6 @@ func (a *Agent) continueTurn(ctx context.Context, state *turnState, turn *[]llm.
 		if len(assistant.ToolCalls) > state.remainingCalls {
 			return llm.Response{}, a.pause(state, fmt.Errorf("%w: tool batch exceeds remaining call budget", ErrLimit))
 		}
-		state.remainingCalls -= len(assistant.ToolCalls)
 		assistant.ToolCalls = slices.Clone(assistant.ToolCalls)
 		for i := range assistant.ToolCalls {
 			assistant.ToolCalls[i].Arguments = slices.Clone(assistant.ToolCalls[i].Arguments)
@@ -256,6 +267,7 @@ func (a *Agent) continueTurn(ctx context.Context, state *turnState, turn *[]llm.
 			if err := ctx.Err(); err != nil {
 				return llm.Response{}, err
 			}
+			state.remainingCalls--
 			result, err := a.executor.Execute(withToolInvocation(ctx, state.runID, call, state.toolRunState), call)
 			if err != nil {
 				result = recoverableMessage(err)

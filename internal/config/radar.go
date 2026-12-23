@@ -8,6 +8,7 @@ import (
 
 type Radar struct {
 	EventsEnabled      bool     `yaml:"events_enabled"`
+	AgentTracesEnabled bool     `yaml:"agent_traces_enabled,omitempty"`
 	RepositoryRoots    []string `yaml:"repository_roots"`
 	GitCollector       bool     `yaml:"git_collector"`
 	ExecutionCollector bool     `yaml:"execution_collector"`
@@ -26,6 +27,9 @@ func (r Radar) Interval() time.Duration {
 
 func (r Radar) validate() error {
 	if !r.EventsEnabled {
+		if r.AgentTracesEnabled {
+			return errors.New("radar.agent_traces_enabled requires radar.events_enabled")
+		}
 		return nil
 	}
 	if len(r.RepositoryRoots) == 0 || len(r.RepositoryRoots) > 8 {

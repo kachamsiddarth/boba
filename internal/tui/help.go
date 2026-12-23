@@ -15,11 +15,12 @@ var shellReference = []helpGroup{
 		{"/retry", "Resume the interrupted turn."},
 		{"/abandon", "Discard the interrupted turn."},
 		{"/clear", "Clear the conversation."},
-		{"/export", "Export the completed conversation to a text file."},
+		{"/export", "Save the conversation and retained TUI activity to a text file."},
 		{"/context", "Inspect context usage."},
 	}},
 	{"Workspace and tools", []helpCommand{
 		{"/tools", "List tools and their availability."},
+		{"/permissions", "Inspect effective tool permissions."},
 		{"/custom-tool", "Open custom tool management."},
 		{"/github", "Show GitHub integration commands."},
 		{"/radar", "Show the local repository intelligence reference."},
@@ -28,7 +29,6 @@ var shellReference = []helpGroup{
 		{"/config", "Show active configuration details."},
 	}},
 	{"Terminal", []helpCommand{
-		{"/mouse [on|off]", "Toggle mouse reporting, or set it explicitly."},
 		{"/exit", "Close Boba."},
 	}},
 }
@@ -56,6 +56,7 @@ var radarReference = []helpGroup{
 		{"/radar monitor <repos|start|stop|status|health|pause|resume>", "Inspect or control the background monitor."},
 		{"/radar monitor <git-on|git-off|execution-on|execution-off>", "Control what the monitor collects."},
 		{"/radar events [repository-id|all] [before-id]", "List recorded engineering events."},
+		{"/radar trace <execution-id|latest> [after-id]", "Read an agent execution trace."},
 		{"/radar findings [state] [after-id]", "List correlated findings."},
 		{"/radar finding <id>", "Inspect a finding."},
 		{"/radar resolve <id>", "Resolve a finding."},

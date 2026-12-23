@@ -117,15 +117,16 @@ func (v *viewport) append(item entry) {
 		style = rose
 	case "Tool result":
 		style, label = green, "✓"
-	case "Bug Capsules", "Radar", "Radar events", "Help", "Radar help", "Capsule help", "GitHub help":
+	case "Bug Capsules", "Radar", "Radar events", "Help", "Radar help", "Capsule help", "GitHub help", "MOM", "Child agent":
 		style = rose
 	}
 	if item.label == "Tool" || item.label == "Tool result" || item.label == "Tool error" || item.label == "Tool interrupted" {
 		summary, details, _ := strings.Cut(body, "\n")
-		body = style.Bold(true).Render(label + " " + summary)
+		body = style.Bold(true).Render("╭─ " + label + " " + summary)
 		if details != "" {
-			body += "\n  " + strings.ReplaceAll(details, "\n", "\n  ")
+			body += "\n│ " + strings.ReplaceAll(details, "\n", "\n│ ")
 		}
+		body += "\n" + style.Render("╰─")
 	} else {
 		v.rows = append(v.rows, style.Bold(true).Render(label))
 	}

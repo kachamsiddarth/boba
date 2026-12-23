@@ -22,6 +22,7 @@ type ToolAvailability struct {
 	Decision   permissions.Decision
 	Available  bool
 	Reason     string
+	RuleSource string
 }
 
 // Tool is a trusted implementation. Execute must honor context cancellation.
@@ -230,6 +231,12 @@ func (r *Registry) Availability(ctx context.Context, policy permissions.PolicyEn
 			return nil, ErrInfrastructure
 		}
 		status := ToolAvailability{Definition: cloneDefinition(entry.definition), Decision: decision}
+		if source, ok := policy.(interface{ ExplicitRule(string) bool }); ok {
+			status.RuleSource = "default"
+			if source.ExplicitRule(entry.definition.Name) {
+				status.RuleSource = "explicit"
+			}
+		}
 		switch decision {
 		case permissions.Allow:
 			status.Available, status.Reason = true, "permitted by active policy"

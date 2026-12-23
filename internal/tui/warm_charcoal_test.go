@@ -22,7 +22,7 @@ func TestPermissionPanelKeepsPreviewVisibleAndFailsClosed(t *testing.T) {
 			}}
 			m.Update(p)
 			view := ansi.Strip(m.View().Content)
-			for _, want := range []string{"Permission required", toolTitle(name), name, "TARGET PATH", "[Y] Approve"} {
+			for _, want := range []string{"Permission required", toolTitle(name), name, "TARGET PATH", "Allow once", "Deny", "Enter confirm"} {
 				if !strings.Contains(view, want) {
 					t.Errorf("missing %q from permission panel", want)
 				}
@@ -39,7 +39,7 @@ func TestPermissionPanelKeepsPreviewVisibleAndFailsClosed(t *testing.T) {
 			}
 			p.request.Preview.Details = []permissions.Detail{{Label: "Command", Value: "sensitive-fixture-key"}}
 			m.Update(p)
-			if view := ansi.Strip(m.View().Content); strings.Contains(view, "sensitive-fixture-key") || strings.Contains(view, "[Y]") {
+			if view := ansi.Strip(m.View().Content); strings.Contains(view, "sensitive-fixture-key") || strings.Contains(view, "Allow once") {
 				t.Fatal("secret-bearing preview rendered or appeared approvable")
 			}
 			m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
@@ -56,7 +56,7 @@ func TestCommandReferencesGroupAndWrap(t *testing.T) {
 		command string
 		want    []string
 	}{
-		{"/help", []string{"WORKSPACE AND TOOLS", "/mouse [on|off]", "TERMINAL"}},
+		{"/help", []string{"WORKSPACE AND TOOLS", "/permissions", "TERMINAL"}},
 		{"/radar", []string{"SEARCH AND INSPECTION", "BUG CAPSULES", "CAPSULE LIFECYCLE", "/radar capsule output <id>", "--stream"}},
 	} {
 		m.slash(tc.command)
@@ -82,20 +82,12 @@ func TestCommandReferencesGroupAndWrap(t *testing.T) {
 	}
 }
 
-func TestExplicitMouseModesClearDragAndIgnoreInvalidOptions(t *testing.T) {
+func TestWheelScrollingDoesNotRequireMouseCommands(t *testing.T) {
 	m := newModel(t.Context(), nil, Settings{}, NewApproval(time.Second), nil)
-	m.slash("/mouse on")
-	m.slash("/mouse on")
-	if view := m.View(); view.MouseMode != tea.MouseModeCellMotion || !strings.Contains(view.Content, "Mouse on") {
-		t.Fatal("explicit enable should be idempotent and visible")
-	}
-	m.slash("/mouse bad")
-	if m.View().MouseMode != tea.MouseModeCellMotion {
-		t.Fatal("invalid option changed mouse mode")
-	}
-	m.scrollDragging, m.scrollGrab = true, 3
-	m.slash("/mouse off")
-	if m.View().MouseMode != tea.MouseModeNone || m.scrollDragging || m.scrollGrab != 0 {
-		t.Fatal("disable did not reset reporting and drag state")
+	for _, command := range []string{"/mouse on", "/mouse off", "/mouse bad"} {
+		m.slash(command)
+		if m.View().MouseMode != tea.MouseModeCellMotion || !strings.Contains(m.entries[len(m.entries)-1].text, "Unknown slash command") {
+			t.Fatal("mouse command was accepted or changed wheel reporting")
+		}
 	}
 }

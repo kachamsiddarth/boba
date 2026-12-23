@@ -57,6 +57,15 @@ type PolicyEngine interface {
 // Policy applies immutable exact-name rules.
 type Policy struct{ rules map[string]Decision }
 
+// ExplicitRule reports whether a tool has an exact configured rule.
+func (p *Policy) ExplicitRule(name string) bool {
+	if p == nil {
+		return false
+	}
+	_, ok := p.rules[name]
+	return ok
+}
+
 // NewPolicy validates and snapshots the configured rules.
 func NewPolicy(cfg Config) (*Policy, error) {
 	if err := cfg.Validate(); err != nil {
