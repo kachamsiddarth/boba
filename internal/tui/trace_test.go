@@ -20,7 +20,8 @@ func TestAgentTraceRendersActivityWithoutChangingConversation(t *testing.T) {
 	} {
 		m.Update(agentTraceNotice(event))
 	}
-	view := ansi.Strip(m.View().Content)
+	// Branding occupies more rows, so trace entries may require scrolling.
+	view := ansi.Strip(strings.Join(m.conversation.rows, "\n"))
 	for _, want := range []string{"execution example", "Requested a child batch", "reviewer · assignment 1 · running",
 		"deadline exceeded", "provider requests 2", "tool attempts 1", "children 1"} {
 		if !strings.Contains(view, want) {

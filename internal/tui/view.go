@@ -12,12 +12,26 @@ func (m *model) inset() int {
 	if m.width >= 34 {
 		return 2
 	}
+	if m.width >= 12 {
+		return 1
+	}
 	return 0
 }
 
 func (m *model) contentWidth() int { return max(1, m.width-2*m.inset()) }
 
 func (m *model) headerHeight() int {
+	rows := m.textHeaderHeight()
+	if m.showLogo() {
+		rows = logoHeight
+	}
+	if m.height >= 7 {
+		rows++
+	}
+	return rows
+}
+
+func (m *model) textHeaderHeight() int {
 	if m.width < 38 || m.height < 9 {
 		return 2
 	}
@@ -26,37 +40,70 @@ func (m *model) headerHeight() int {
 
 func (m *model) suggestionRows() []string {
 	items := m.suggestions()
-	if len(items) == 0 || m.height < m.headerHeight()+7 {
+	limit := min(4, m.height-m.headerHeight()-7)
+	if len(items) == 0 || limit < 1 || m.contentWidth() < 24 {
 		return nil
 	}
 	width := m.contentWidth()
-	// Keep the highlighted command visible even when the list cannot fit.
 	selected := 0
 	if m.commandSelected {
-		selected = m.commandIndex
+		selected = min(m.commandIndex, len(items)-1)
 	}
-	if lipgloss.Width(strings.Join(items, "  "))+3 <= width {
-		badges := append([]string(nil), items...)
-		badges[selected] = rose.Bold(true).Render(badges[selected])
-		return []string{rose.Render("›") + "  " + strings.Join(badges, "  ")}
-	}
-	start := min(max(0, selected-1), max(0, len(items)-3))
-	var rows []string
-	for i := start; i < min(len(items), start+3); i++ {
+	start := min(max(0, selected-limit+1), max(0, len(items)-limit))
+	edge := textStyle.Foreground(lipgloss.Color(borderColor))
+	rows := []string{edge.Render("╭" + strings.Repeat("━", width-2) + "╮")}
+	for i := start; i < min(len(items), start+limit); i++ {
+		name := items[i]
+		desc := ansi.Truncate(commandDescription(name), max(0, width-5-lipgloss.Width(name)), "…")
+		nameStyle := textStyle
 		if i == selected {
-			rows = append(rows, rose.Bold(true).Render("› "+items[i]))
-		} else {
-			rows = append(rows, "  "+items[i])
+			nameStyle = rose.Bold(true)
 		}
+		content := nameStyle.Render(name) + strings.Repeat(" ", max(1, width-4-lipgloss.Width(name)-lipgloss.Width(desc))) + muted.Render(desc)
+		rows = append(rows, edge.Render("┃")+" "+content+" "+edge.Render("┃"))
 	}
-	return rows
+	return append(rows, edge.Render("╰"+strings.Repeat("━", width-2)+"╯"))
 }
 
 func (m *model) dividerRows() int {
+	if m.boxedEditor() {
+		return 2
+	}
 	if m.height >= m.headerHeight()+6 {
 		return 1
 	}
 	return 0
+}
+
+func (m *model) boxedEditor() bool {
+	return m.contentWidth() >= 16 && m.height >= m.headerHeight()+8
+}
+
+func (m *model) editorTextWidth() int {
+	if m.boxedEditor() {
+		return max(2, m.contentWidth()-6)
+	}
+	return max(2, m.contentWidth()-2)
+}
+
+func (m *model) editorBorder(top bool, label string) string {
+	left, right := "╰", "╯"
+	if top {
+		left, right = "╭", "╮"
+	}
+	edge := textStyle.Foreground(lipgloss.Color(separatorColor))
+	inside := ""
+	if top && label != "" {
+		inside = " " + ansi.Truncate(label, m.contentWidth()-6, "…") + " "
+	}
+	return edge.Render(left) + inside + edge.Render(strings.Repeat("━", max(0, m.contentWidth()-2-lipgloss.Width(inside)))+right)
+}
+
+func (m *model) editorBoxRow(row string) string {
+	edge := textStyle.Foreground(lipgloss.Color(separatorColor)).Render("┃")
+	width := m.contentWidth() - 4
+	row = ansi.Truncate(row, width, "…")
+	return edge + " " + row + strings.Repeat(" ", max(0, width-lipgloss.Width(row))) + " " + edge
 }
 
 func (m *model) editorHeightLimit() int {
@@ -82,18 +129,22 @@ func (m *model) header() []string {
 	}
 	badge := statusStyle.Bold(true).Render(singleLine(status))
 	width := m.contentWidth()
-	cup := [3]string{"  ╷  ", "╭───╮", "╰•••╯"}
-	if m.settings.ASCII {
-		cup = [3]string{"  |  ", "/---\\", "\\ooo/"}
+	if m.showLogo() {
+		rows := make([]string, logoHeight)
+		rows[0] = pair(rose.Bold(true).Render("BOBA"), badge, width-logoWidth-2)
+		rows[1] = muted.Render("YOUR LLM. YOUR TOOLS. YOUR RUNTIME.")
+		rows[2] = muted.Render(model)
+		rows[3] = muted.Render(workspace)
+		return rows
 	}
-	if m.headerHeight() == 2 {
+	if m.textHeaderHeight() == 2 {
 		return []string{pair(rose.Bold(true).Render("BOBA"), badge, width),
 			pair(muted.Render(model), muted.Render(workspace), width)}
 	}
 	return []string{
-		pair(rose.Render(cup[0])+"  "+rose.Bold(true).Render("BOBA"), badge, width),
-		rose.Render(cup[1]) + "  " + muted.Render("YOUR LLM. YOUR TOOLS. YOUR RUNTIME."),
-		rose.Render(cup[2]) + "  " + pair(muted.Render(model), muted.Render(workspace), width-7),
+		pair(rose.Bold(true).Render("BOBA"), badge, width),
+		muted.Render("YOUR LLM. YOUR TOOLS. YOUR RUNTIME."),
+		pair(muted.Render(model), muted.Render(workspace), width),
 	}
 }
 
@@ -104,9 +155,30 @@ func pair(left, right string, width int) string {
 }
 
 func (m *model) paint(row string) string {
+	return m.paintBorder(row, false)
+}
+
+func (m *model) paintBorder(row string, roundedJunction bool) string {
 	width := m.contentWidth()
-	row = strings.Repeat(" ", m.inset()) + ansi.Truncate(row, width, "…")
-	row += strings.Repeat(" ", max(0, m.width-lipgloss.Width(row)))
+	prefix := ""
+	if m.inset() > 0 {
+		border := "┃" + strings.Repeat(" ", m.inset()-1)
+		if roundedJunction {
+			border = "╰" + strings.Repeat("━", m.inset()-1)
+		}
+		prefix = textStyle.Foreground(lipgloss.Color(borderColor)).Render(border)
+	}
+	row = prefix + ansi.Truncate(row, width, "…")
+	if m.inset() > 0 {
+		fill, right := " ", "┃"
+		if roundedJunction {
+			fill, right = "━", "╯"
+		}
+		row += strings.Repeat(fill, max(0, m.width-lipgloss.Width(row)-1))
+		row += textStyle.Foreground(lipgloss.Color(borderColor)).Render(right)
+	} else {
+		row += strings.Repeat(" ", max(0, m.width-lipgloss.Width(row)))
+	}
 	row = sgr.ReplaceAllStringFunc(row, func(sequence string) string {
 		// Child styles may reset or replace the background. Reassert the
 		// frame color before the next cell, including the right-side padding.
@@ -116,6 +188,22 @@ func (m *model) paint(row string) string {
 		return sequence + frameBG
 	})
 	return frameText + frameBG + row + "\x1b[0m"
+}
+
+// rule joins the horizontal separator to the left boundary. A status label
+// can occupy part of the input separator while work is in progress.
+func (m *model) rule(label string) string {
+	width := m.contentWidth()
+	line := ""
+	if label != "" {
+		line = ansi.Truncate(label+" ", width, "…")
+	}
+	line += textStyle.Foreground(lipgloss.Color(separatorColor)).Render(strings.Repeat("━", max(0, width-lipgloss.Width(line))))
+	painted := m.paint(line)
+	if i := strings.LastIndex(painted, "┃"); i >= 0 {
+		painted = painted[:i] + "┫" + painted[i+len("┃"):]
+	}
+	return strings.Replace(painted, "┃", "┣", 1)
 }
 
 func (m *model) finishFrame(frame []string) string {
@@ -144,8 +232,16 @@ func (m *model) render() string {
 		return m.renderContext()
 	}
 	var frame []string
-	for _, row := range m.header() {
-		frame = append(frame, m.paint(row))
+	for i, row := range m.header() {
+		if m.showLogo() {
+			frame = append(frame, m.paintLogo(row, i))
+		} else {
+			frame = append(frame, m.paint(row))
+		}
+	}
+	if m.height >= 7 {
+		line := textStyle.Foreground(lipgloss.Color(separatorColor)).Render(strings.Repeat("━", m.contentWidth()))
+		frame = append(frame, m.paintBorder(line, true))
 	}
 	approving := m.pending != nil && m.pending.ctx.Err() == nil
 	if approving {
@@ -191,14 +287,24 @@ func (m *model) render() string {
 		frame = append(frame, m.paint(row))
 	}
 	if m.dividerRows() > 0 {
-		divider := lipgloss.NewStyle().Foreground(lipgloss.Color(secondaryAccent)).Render(strings.Repeat("─", m.contentWidth()))
+		divider := ""
 		if m.loading() && !approving {
 			divider = rose.Bold(true).Render(m.loadingLabel(m.workStatus()))
 		}
-		frame = append(frame, m.paint(divider))
+		if m.boxedEditor() {
+			frame = append(frame, m.paint(m.editorBorder(true, divider)))
+		} else {
+			frame = append(frame, m.rule(divider))
+		}
 	}
 	for _, line := range m.editorRows() {
+		if m.boxedEditor() {
+			line = m.editorBoxRow(line)
+		}
 		frame = append(frame, m.paint(line))
+	}
+	if m.boxedEditor() {
+		frame = append(frame, m.paint(m.editorBorder(false, "")))
 	}
 	hints := "Enter send · ↑/↓ prompts · PgUp/PgDn scroll · /help"
 	switch {

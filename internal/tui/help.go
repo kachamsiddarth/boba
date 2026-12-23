@@ -108,6 +108,18 @@ func commandNames() []string {
 	return names
 }
 
+func commandDescription(name string) string {
+	for _, group := range shellReference {
+		for _, command := range group.commands {
+			usage, _, _ := strings.Cut(command.usage, " ")
+			if usage == name {
+				return command.description
+			}
+		}
+	}
+	return ""
+}
+
 func referenceText(intro, example string, groups ...[]helpGroup) string {
 	var text strings.Builder
 	text.WriteString(intro + "\n")

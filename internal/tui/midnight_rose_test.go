@@ -185,8 +185,8 @@ func TestProviderThinkingAnimatesBeforeFirstToolAndOffersASCIIFallback(t *testin
 	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	view := ansi.Strip(m.View().Content)
 	if cmd == nil || m.animation.stop == nil || !strings.Contains(view, "o Boba is thinking") ||
-		!strings.Contains(view, "\\ooo/") || !strings.Contains(view, "YOUR LLM. YOUR TOOLS. YOUR RUNTIME.") {
-		t.Fatal("thinking status or ASCII logo was absent before any tool call")
+		m.showLogo() || !strings.Contains(view, "YOUR LLM. YOUR TOOLS. YOUR RUNTIME.") {
+		t.Fatal("thinking status or text-only ASCII branding was absent before any tool call")
 	}
 	m.Update(bubbleTick(m.animation.seq))
 	if !strings.Contains(ansi.Strip(m.View().Content), "O Boba is thinking") {

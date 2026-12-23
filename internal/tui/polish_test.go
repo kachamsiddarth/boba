@@ -116,13 +116,12 @@ func TestLongResponseNavigation(t *testing.T) {
 func TestKeyboardSelectionAndBrand(t *testing.T) {
 	m := newModel(t.Context(), nil, Settings{Model: "mock-model", Workspace: "boba"}, NewApproval(time.Second), nil)
 	view := ansi.Strip(m.View().Content)
-	for _, fragment := range []string{"╰•••╯", "BOBA", "YOUR LLM. YOUR TOOLS. YOUR RUNTIME.", "Model  mock-model", "Workspace  boba", "Ask Boba anything…"} {
+	for _, fragment := range []string{"BOBA", "YOUR LLM. YOUR TOOLS. YOUR RUNTIME.", "Model  mock-model", "Workspace  boba", "Ask Boba anything…"} {
 		if !strings.Contains(view, fragment) {
 			t.Errorf("header or editor missing %q", fragment)
 		}
 	}
 	m.key(tea.KeyPressMsg{Text: "/"})
-	m.key(tea.KeyPressMsg{Code: tea.KeyDown})
 	m.key(tea.KeyPressMsg{Code: tea.KeyDown})
 	if m.suggestedCommand() != "/model" || !strings.Contains(ansi.Strip(m.View().Content), "/model") {
 		t.Fatal("keyboard selection was not visible")
