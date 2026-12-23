@@ -9,11 +9,13 @@ import (
 
 	"boba/internal/agent"
 	"boba/internal/llm"
+	"boba/internal/mcpclient"
 	"boba/internal/radar/events"
 )
 
 type traceObserverKey struct{}
 type traceBufferKey struct{}
+type mcpActorKey struct{}
 
 // WithAgentTraceObserver delivers metadata in emission order. The observer
 // must return promptly and may discard events under presentation backpressure.
@@ -60,8 +62,29 @@ func (s *RunService) traceContext(ctx context.Context) (context.Context, func())
 		return ctx, func() {}
 	}
 	trace := &traceBuffer{observe: observe}
+	activity := s.mcp.DrainActivity()
+	if len(activity) != 0 {
+		lifecycle := rand.Text()
+		for _, item := range activity {
+			trace.emit(events.AgentTrace{ExecutionID: lifecycle, AgentID: "orchestrator", Role: "mom", Stage: "mcp_" + item.Stage, MCPServer: item.Server})
+		}
+	}
 	ctx = context.WithValue(ctx, traceBufferKey{}, trace)
 	ctx = agent.WithRunObserver(ctx, trace.mom)
+	if s.mcp != nil {
+		ctx = mcpclient.WithObserver(ctx, func(ctx context.Context, server, tool, stage string, elapsed time.Duration) {
+			invocation, ok := agent.ToolInvocationFromContext(ctx)
+			if !ok {
+				return
+			}
+			actor, role := "orchestrator", "mom"
+			if id, ok := ctx.Value(mcpActorKey{}).(string); ok {
+				actor, role = id, "child"
+			}
+			trace.emit(events.AgentTrace{ExecutionID: invocation.RunID, AgentID: actor, Role: role, Stage: stage,
+				MCPServer: server, MCPTool: tool, ElapsedMS: elapsed.Milliseconds()})
+		})
+	}
 	return ctx, func() {
 		if !s.radarEvents.AgentTracesEnabled || len(trace.items) == 0 {
 			return

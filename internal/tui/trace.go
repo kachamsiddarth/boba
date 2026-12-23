@@ -11,6 +11,14 @@ import (
 type agentTraceNotice events.AgentTrace
 
 func (m *model) showAgentTrace(event events.AgentTrace) {
+	if stage, ok := strings.CutPrefix(event.Stage, "mcp_"); ok {
+		detail := strings.ReplaceAll(stage, "_", " ")
+		if event.MCPTool != "" {
+			detail = event.MCPTool + " · " + detail
+		}
+		m.add("MCP · "+singleLine(event.MCPServer), singleLine(detail))
+		return
+	}
 	if strings.HasPrefix(event.Stage, "skill_") {
 		actor := "MOM"
 		if event.Role == "child" {

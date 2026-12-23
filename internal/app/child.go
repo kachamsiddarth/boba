@@ -54,6 +54,7 @@ const childInstructions = "You are a Boba agent. Work on the assigned task using
 // ExecuteChild synchronously runs one configured child with an empty history.
 // The service read lock protects shared tools against refresh and shutdown.
 func (s *RunService) ExecuteChild(ctx context.Context, id string, task ChildTask) ChildResult {
+	s.refreshMCP(ctx)
 	if err := ctx.Err(); err != nil {
 		return childRunError(ChildResult{Status: ChildFailed}, err)
 	}
@@ -150,6 +151,7 @@ func (s *RunService) executeChild(ctx context.Context, id string, task ChildTask
 	}
 	scope := skillScope{catalog: s.skills.Restrict(profile.AllowedSkills), agentID: id}
 	ctx = context.WithValue(ctx, skillScopeKey{}, scope)
+	ctx = context.WithValue(ctx, mcpActorKey{}, id)
 	instructions = withSkillCatalog(ctx, instructions, scope.catalog, registry, policy, key)
 	options := []agent.Option{agent.WithContextSelector(a.selector), agent.WithSystemInstruction(instructions)}
 	if profile.MaxProviderRequests != 0 {

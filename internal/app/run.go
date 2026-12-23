@@ -13,6 +13,7 @@ import (
 	"boba/internal/customtools"
 	"boba/internal/integrations"
 	"boba/internal/llm"
+	"boba/internal/mcpclient"
 	"boba/internal/permissions"
 	"boba/internal/radar/events"
 	"boba/internal/skills"
@@ -21,6 +22,7 @@ import (
 
 // RunService exposes the agent through the application's run entry point.
 type RunService struct {
+	mcp          *mcpclient.Manager
 	skills       skills.Catalog
 	mu           sync.RWMutex
 	closed       bool
@@ -49,7 +51,23 @@ func (s *RunService) Close() error {
 	if s.application != nil && s.application.radarSidecar != nil {
 		sidecarErr = s.application.radarSidecar.Shutdown(context.Background())
 	}
-	return errors.Join(sidecarErr, s.custom.Close(), s.integrations.Close())
+	mcpErr := s.mcp.Close()
+	_, flush := s.traceContext(context.Background())
+	flush()
+	return errors.Join(sidecarErr, mcpErr, s.custom.Close(), s.integrations.Close())
+}
+
+func (s *RunService) MCPStatuses() []mcpclient.Status { return s.mcp.Status() }
+
+func (s *RunService) refreshMCP(ctx context.Context) {
+	if !s.mcp.NeedsRefresh() {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.mcp.Refresh(ctx)
+	}
 }
 
 // RefreshCustomTools publishes the current registered servers between runs.
@@ -116,6 +134,7 @@ func newRunService(provider llm.Provider, model string, logger *slog.Logger, reg
 
 // Run executes one bounded conversation.
 func (s *RunService) Run(ctx context.Context, message string) (llm.Response, error) {
+	s.refreshMCP(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
@@ -133,6 +152,7 @@ func (s *RunService) Continue(ctx context.Context, history []llm.Message, messag
 
 // ContinueWithReference uses the same runtime and permissions as Continue.
 func (s *RunService) ContinueWithReference(ctx context.Context, history []llm.Message, message, reference string) (llm.Response, []llm.Message, error) {
+	s.refreshMCP(ctx)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
