@@ -15,11 +15,13 @@ import (
 	"boba/internal/llm"
 	"boba/internal/permissions"
 	"boba/internal/radar/events"
+	"boba/internal/skills"
 	"boba/internal/tools"
 )
 
 // RunService exposes the agent through the application's run entry point.
 type RunService struct {
+	skills       skills.Catalog
 	mu           sync.RWMutex
 	closed       bool
 	agent        *agent.Agent

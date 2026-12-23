@@ -26,6 +26,7 @@ type Config struct {
 	Context          *Context            `yaml:"-"`
 	Integrations     Integrations        `yaml:"-"`
 	Radar            Radar               `yaml:"radar,omitempty"`
+	Skills           Skills              `yaml:"skills,omitempty"`
 }
 
 // Workspace controls explicit access to local project data.
@@ -211,6 +212,9 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 }
 
 func (c Config) Validate() error {
+	if err := c.Skills.validate(); err != nil {
+		return err
+	}
 	if err := c.Radar.validate(); err != nil {
 		return err
 	}

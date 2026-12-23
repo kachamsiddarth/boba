@@ -9,6 +9,7 @@ import (
 
 	"boba/internal/agent"
 	"boba/internal/permissions"
+	"boba/internal/skills"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -52,6 +53,7 @@ type AgentConfig struct {
 	Model               string    `yaml:"model,omitempty"`
 	SystemPrompt        string    `yaml:"system_prompt,omitempty"`
 	AllowedTools        *[]string `yaml:"allowed_tools,omitempty"`
+	AllowedSkills       *[]string `yaml:"allowed_skills,omitempty"`
 	MaxProviderRequests *int      `yaml:"max_provider_requests,omitempty"`
 }
 
@@ -87,6 +89,13 @@ func (a *AgentConfig) UnmarshalYAML(node *yaml.Node) error {
 					return errors.New("allowed_tools requires tool names")
 				}
 			}
+		case "allowed_skills":
+			tag, target = "!!seq", &a.AllowedSkills
+			for _, item := range value.Content {
+				if item.ShortTag() != "!!str" {
+					return errors.New("allowed_skills requires skill names")
+				}
+			}
 		case "max_provider_requests":
 			tag, target = "!!int", &a.MaxProviderRequests
 		default:
@@ -109,6 +118,7 @@ type ResolvedAgent struct {
 	Name, Description, ProviderProfile, SystemPrompt string
 	LLM                                              LLM
 	AllowedTools                                     []string
+	AllowedSkills                                    []string
 	MaxProviderRequests                              int
 }
 
@@ -190,6 +200,17 @@ func (c Config) resolveAgent(id string, input AgentConfig, child bool) (Resolved
 			}
 			seen[name] = true
 			result.AllowedTools = append(result.AllowedTools, name)
+		}
+	}
+	if input.AllowedSkills != nil {
+		result.AllowedSkills = make([]string, 0, len(*input.AllowedSkills))
+		seen := make(map[string]bool)
+		for _, name := range *input.AllowedSkills {
+			if !skills.ValidName(name) || seen[name] {
+				return ResolvedAgent{}, errors.New("allowed_skills requires unique exact skill names")
+			}
+			seen[name] = true
+			result.AllowedSkills = append(result.AllowedSkills, name)
 		}
 	}
 	return result, nil

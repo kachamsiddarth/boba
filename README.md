@@ -425,6 +425,19 @@ during traversal, and exclude common sensitive names such as `.env` and `.git`.
 Git queries use isolated configuration and bounded output. Enable them only
 for a trusted checkout and keep sensitive data outside the workspace.
 
+# Agent skills
+
+Skills give Boba reusable instructions and supporting files for tasks such as
+code review and API design. Enable `skills.enabled` in your YAML and place a
+package in `<workspace>/.agents/skills/<name>/SKILL.md` or
+`~/.agents/skills/<name>/SKILL.md`. MOM can select and load relevant skills
+during a normal conversation.
+
+Use `boba --config configs/boba.yaml skills list`, `skills show <name>`, or
+`skills validate` to inspect the catalog. See the
+[Agent Skills guide](docs/AGENT_SKILLS.md) for permissions, child scopes,
+and example packages.
+
 # Custom tools
 
 Boba supports local custom tools through its Go SDK and MCP host. Follow the

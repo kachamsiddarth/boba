@@ -172,6 +172,13 @@ agents:
 # Workspace configuration
 # ------------------------------------------------------------
 
+# Opt in to reusable local Agent Skills. Additional relative directories are
+# resolved against workspace.root. Uncomment this block to try bundled skills.
+# skills:
+#   enabled: true
+#   directories:
+#     - examples/skills
+
 workspace:
   root: ..
   filesystem:
@@ -187,6 +194,9 @@ permissions:
   default: deny
 
   tools:
+    # Enable these exact names when skills are enabled with an explicit policy.
+    # load_skill: allow
+    # read_skill_resource: allow
     # MOM can dispatch children, but approval is required.
     spawn_subagent: require_approval
 
