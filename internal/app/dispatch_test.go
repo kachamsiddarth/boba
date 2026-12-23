@@ -83,6 +83,27 @@ func TestDispatchMOMMayAnswerDirectly(t *testing.T) {
 	}
 }
 
+func TestDispatchPreviewExplainsConcurrency(t *testing.T) {
+	s := dispatchFixture(t, func(*http.Request) (*http.Response, error) {
+		t.Fatal("preview must not contact a provider")
+		return nil, nil
+	}, true)
+	tool, ok := s.registry.Get(spawnName)
+	if !ok {
+		t.Fatal("missing dispatch tool")
+	}
+	d := tool.(*childDispatcher)
+	preview, err := d.Preview(spawnBatch(2))
+	if err != nil || !strings.Contains(preview.Operation, "2 assignments can run in parallel") || len(preview.Details) != 2 {
+		t.Fatalf("unexpected preview: %+v, %v", preview, err)
+	}
+	d.limits.Concurrent = 1
+	preview, err = d.Preview(spawnBatch(2))
+	if err != nil || !strings.Contains(preview.Operation, "one at a time") {
+		t.Fatalf("unexpected sequential preview: %+v, %v", preview, err)
+	}
+}
+
 func TestDispatchApprovalShowsExactCanonicalTransfer(t *testing.T) {
 	const task = "Review <file>\nnext line"
 	const reference = "Evidence\tline 42"

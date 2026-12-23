@@ -176,7 +176,7 @@ func TestCapsuleLoadingDoesNotDuplicateListInspectionOrPagination(t *testing.T) 
 		loading := m.View().Content
 		if !m.capsuleBusy || strings.Count(loading, "Loading capsule data") != 1 ||
 			strings.Count(loading, "Bug Capsules") != index || len(m.entries) != 2*index+1 ||
-			m.entries[2*index] != (entry{"You", step.command}) {
+			m.entries[2*index] != (entry{label: "You", text: step.command}) {
 			t.Fatalf("%s created a duplicate section or failed to show loading", step.command)
 		}
 		select {

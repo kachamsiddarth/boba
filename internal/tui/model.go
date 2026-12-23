@@ -35,6 +35,7 @@ type Settings struct {
 	Model, Provider, Workspace, Timeout, LogLevel      string
 	ContextEnabled                                     bool
 	ASCII                                              bool
+	AgentTrace                                         bool
 	ContextWindowTokens, ContextBudget, ContextReserve int
 	OpenBrowser                                        func(context.Context, string) error
 	OpenRadar                                          func(context.Context) (Radar, error)
@@ -110,7 +111,10 @@ type toolManagementDone struct {
 	err    error
 }
 
-type entry struct{ label, text string }
+type entry struct {
+	label, text string
+	inHistory   bool
+}
 
 type model struct {
 	ctx              context.Context
@@ -122,6 +126,7 @@ type model struct {
 	cancelTurn       context.CancelFunc
 	pausedTurn       *agent.PausedTurn
 	pending          *approvalPrompt
+	approvalChoice   int
 	startupErr       error
 	history          []llm.Message
 	entries          []entry
@@ -130,14 +135,12 @@ type model struct {
 	width, height    int
 	activity         string
 	conversation     viewport
-	browsing         bool
 	hideSuggestions  bool
 	commandSelected  bool
 	commandIndex     int
 	submitted        string
+	turnEntryStart   int
 	shownToolResults int
-	scrollDragging   bool
-	scrollGrab       int
 	toolWizard       *customtools.Wizard
 	customScreen     *customToolScreen
 	customSequence   uint64
@@ -151,7 +154,6 @@ type model struct {
 	radar            radarState
 	capsuleBusy      bool
 	capsulePending   *app.CapsuleRequest
-	mouseReporting   bool
 	recall           promptRecall
 	promptSearch     *promptSearch
 	animation        loadingAnimation
@@ -208,11 +210,12 @@ func (m *model) add(label, value string) {
 	if runes := []rune(value); len(runes) > maxDisplayRunes {
 		value = string(runes[:maxDisplayRunes]) + "\n… [display shortened]"
 	}
-	item := entry{label, value}
+	item := entry{label: label, text: value}
 	m.entries = append(m.entries, item)
 	atBottom := m.conversation.atBottom()
 	if len(m.entries) > maxDisplayEntries {
 		m.entries = m.entries[len(m.entries)-maxDisplayEntries:]
+		m.turnEntryStart--
 		m.conversation.dropFirst()
 	}
 	m.conversation.append(item)
@@ -252,6 +255,7 @@ func (m *model) start(message string) {
 	m.rememberPrompt(message)
 	m.input, m.cursor = nil, 0
 	m.conversation.bottom()
+	m.turnEntryStart = len(m.entries)
 	m.add("You", message)
 	m.shownToolResults = 0
 	history := m.history
@@ -266,6 +270,14 @@ func (m *model) runTurn(run func(context.Context) (llm.Response, []llm.Message, 
 	m.worker.Go(func() {
 		defer cancel()
 		ctx := contextusage.WithObserver(ctx, m.contextFeed.record)
+		if m.settings.AgentTrace {
+			ctx = app.WithAgentTraceObserver(ctx, func(event events.TimedTrace) {
+				select {
+				case m.approval.events <- agentTraceNotice(event.Trace):
+				default:
+				}
+			})
+		}
 		ctx = app.WithToolObserver(ctx, func(name string) {
 			select {
 			case m.approval.events <- toolStarted(name):
@@ -363,7 +375,6 @@ func (m *model) update(event tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case tea.WindowSizeMsg:
-		m.scrollDragging = false
 		follow := m.conversation.atBottom()
 		widthChanged := event.Width != m.width
 		m.width, m.height = event.Width, event.Height
@@ -375,23 +386,20 @@ func (m *model) update(event tea.Msg) (tea.Model, tea.Cmd) {
 		if m.contextPanel.open {
 			m.scrollContext(0)
 		}
-	case tea.MouseMsg:
-		if m.mouseReporting {
-			m.mouse(event)
-		}
+	case tea.MouseWheelMsg:
+		m.scrollWheel(event.Button)
 	case tea.KeyPressMsg:
 		return m, m.key(event)
 	case tea.PasteMsg:
 		if m.pending == nil && !m.contextPanel.open {
 			follow := m.conversation.atBottom()
-			m.browsing = false
 			m.insert(event.Content)
 			m.conversation.adjust(m.conversationHeight(), follow)
 		}
 	case approvalPrompt:
 		if event.ctx.Err() == nil {
 			m.pending = &event
-			m.scrollDragging = false
+			m.approvalChoice = 1 // Deny is selected until the user explicitly chooses otherwise.
 			m.activity = "Approval required"
 		}
 		return m, m.waitEvent()
@@ -407,6 +415,9 @@ func (m *model) update(event tea.Msg) (tea.Model, tea.Cmd) {
 		m.activity = "Continuing agent task"
 		m.addToolResult(llm.Message(event))
 		m.toolRequestedAt, m.toolCommand = time.Time{}, ""
+		return m, m.waitEvent()
+	case agentTraceNotice:
+		m.showAgentTrace(events.AgentTrace(event))
 		return m, m.waitEvent()
 	case providerRetry:
 		m.activity = "Waiting before retry"
@@ -454,6 +465,9 @@ func (m *model) update(event tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			m.add("Boba", event.response.Message.Content)
+			if len(event.turn) != 0 {
+				m.markExportedTurn(event.turn)
+			}
 		}
 		m.shownToolResults = 0
 		m.submitted = ""
@@ -471,11 +485,12 @@ func (m *model) update(event tea.Msg) (tea.Model, tea.Cmd) {
 func (m *model) addToolResult(message llm.Message) {
 	display := events.NewCapsuleDisplay("", m.settings.ExportProviderCredential)
 	message.ToolName = singleLine(display.Text(message.ToolName))
+	output := cleanText(display.Text(message.Content))
 	if text, ok := strings.CutPrefix(message.Content, "Tool error: "); ok {
 		m.add("Tool error", message.ToolName+" · "+display.Text(text))
 		return
 	}
-	label, body := "Tool result", message.ToolName+"\n"+display.Text(message.Content)
+	label, body := "Tool result", message.ToolName+"\n"+formatToolOutput(message.ToolName, output)
 	switch message.ToolName {
 	case "write_file", "edit_file", "create_directory", "run_tests", "run_build", "run_command":
 		var result struct {
@@ -513,12 +528,12 @@ func (m *model) addToolResult(message llm.Message) {
 			}
 			for _, output := range []struct{ label, text string }{{"stdout", result.Stdout}, {"stderr", result.Stderr}} {
 				if output.text != "" {
-					body += "\n\n─ " + output.label + " ─\n" + toolPreview(display.Text(output.text), 800)
+					body += "\n\n─ " + output.label + " ─\n" + display.Text(output.text)
 				}
 			}
 		}
 	}
-	m.add(label, toolPreview(body, 2400))
+	m.add(label, body)
 }
 
 func toolOutcome(tool, status, command string) string {
@@ -553,20 +568,14 @@ func toolOutcome(tool, status, command string) string {
 	}
 }
 
-func toolPreview(text string, limit int) string {
-	if runes := []rune(text); len(runes) > limit {
-		return string(runes[:limit]) + "\n… [display shortened]"
-	}
-	return text
-}
-
 func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 	stroke := key.Keystroke()
 	wasAtBottom := m.conversation.atBottom()
 	priorHeight := m.conversation.height
 	defer func() {
 		height := m.conversationHeight()
-		m.conversation.adjust(height, wasAtBottom && height != priorHeight)
+		scrolling := strings.Contains(stroke, "pgup") || strings.Contains(stroke, "pgdown") || stroke == "ctrl+home" || stroke == "alt+home"
+		m.conversation.adjust(height, wasAtBottom && height != priorHeight && !scrolling)
 	}()
 	if m.customScreen != nil && m.pending == nil {
 		return m.customToolKey(key)
@@ -601,8 +610,25 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			return nil
 		}
 		answer := strings.ToLower(key.Text)
-		if answer == "" && (stroke == "y" || stroke == "n") {
+		if answer == "" && (stroke == "y" || stroke == "n" || stroke == "1" || stroke == "2") {
 			answer = stroke
+		}
+		if key.Mod&^tea.ModShift == 0 && (answer == "1" || answer == "2") {
+			m.approvalChoice = 0
+			if answer == "2" {
+				m.approvalChoice = 1
+			}
+			return nil
+		}
+		if stroke == "up" || stroke == "down" || stroke == "tab" {
+			m.approvalChoice = 1 - m.approvalChoice
+			return nil
+		}
+		if stroke == "enter" {
+			answer = "n"
+			if m.approvalChoice == 0 {
+				answer = "y"
+			}
 		}
 		if stroke == "esc" || (key.Mod&^tea.ModShift == 0 && (answer == "n" || answer == "y")) {
 			decision := permissions.Rejected
@@ -641,15 +667,14 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 		return nil
 	}
 	switch stroke {
-	case "pgup", "pgdown", "alt+pgup", "alt+pgdown":
+	case "pgup", "pgdown", "alt+pgup", "alt+pgdown", "shift+pgup", "shift+pgdown":
 		delta := -1
 		if strings.HasSuffix(stroke, "pgdown") {
 			delta = 1
 		}
 		m.conversation.move(delta * m.conversation.height)
-		m.browsing = !m.conversation.atBottom()
 	case "ctrl+p", "ctrl+n":
-		if !m.browsing && m.toolWizard == nil {
+		if m.toolWizard == nil {
 			if stroke == "ctrl+p" {
 				m.recallPrompt(-1)
 			} else {
@@ -657,15 +682,13 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			}
 		}
 	case "ctrl+r":
-		if !m.browsing && m.toolWizard == nil {
+		if m.toolWizard == nil {
 			m.promptSearch = &promptSearch{input: string(m.input), cursor: m.cursor}
 			m.input, m.cursor = nil, 0
 		}
 	case "ctrl+home":
-		m.browsing = true
 		m.conversation.top = 0
 	case "ctrl+end":
-		m.browsing = false
 		m.conversation.bottom()
 	case "ctrl+l":
 		return tea.ClearScreen
@@ -674,8 +697,6 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			m.input = []rune(command)
 			m.cursor = len(m.input)
 			m.resetSelection()
-		} else {
-			m.browsing = !m.browsing
 		}
 	case "esc":
 		if m.githubCancel != nil {
@@ -683,7 +704,6 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			return nil
 		}
 		m.hideSuggestions = true
-		m.browsing = false
 		m.resetSelection()
 	case "up", "down":
 		delta := -1
@@ -700,13 +720,16 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			} else {
 				m.commandIndex = (m.commandIndex + delta + len(suggestions)) % len(suggestions)
 			}
-		} else if m.browsing {
-			m.conversation.move(delta)
-		} else if !m.moveInputLine(delta) && m.toolWizard == nil {
+		} else if m.toolWizard == nil {
 			m.recallPrompt(delta)
 		}
+	case "alt+up", "alt+down":
+		delta := -1
+		if stroke == "alt+down" {
+			delta = 1
+		}
+		m.moveInputLine(delta)
 	case "shift+enter", "ctrl+j", "alt+enter":
-		m.browsing = false
 		m.insert("\n")
 		m.conversation.adjust(m.conversationHeight(), wasAtBottom)
 	case "enter":
@@ -724,10 +747,6 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 			answers := append([]string(nil), m.toolWizard.Answers...)
 			m.toolWizard = nil
 			return m.manageTools("create", nil, answers)
-		}
-		if m.browsing {
-			m.browsing = false
-			break
 		}
 		raw := string(m.input)
 		message := strings.TrimSpace(raw)
@@ -790,7 +809,7 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 	case "right":
 		m.cursor = min(len(m.input), m.cursor+1)
 	case "home", "end", "alt+home", "alt+end":
-		if m.browsing || key.Mod&tea.ModAlt != 0 {
+		if key.Mod&tea.ModAlt != 0 {
 			if key.Code == tea.KeyHome {
 				m.conversation.top = 0
 			} else {
@@ -814,7 +833,6 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 		if key.Text == "" {
 			return nil
 		}
-		m.browsing = false
 		m.insert(key.Text)
 		m.conversation.adjust(m.conversationHeight(), wasAtBottom)
 	}
@@ -859,9 +877,6 @@ func (m *model) slash(command string) tea.Cmd {
 		switch strings.ToLower(fields[0]) {
 		case "/github":
 			return m.runGitHub(fields[1:])
-		case "/mouse":
-			m.setMouseMode(fields[1:])
-			return nil
 		}
 	}
 	if strings.HasPrefix(strings.ToLower(command), "/tools ") {
@@ -883,7 +898,7 @@ func (m *model) slash(command string) tea.Cmd {
 		m.openCustomTools()
 	case "/help":
 		m.showReference("Help", referenceText("Enter sends · Shift+Enter adds a line · ↑/↓ recall at editor boundaries\nCtrl+P/N recall · Ctrl+R searches · PgUp/PgDn scroll · Tab switches focus\nType / for suggestions · Esc dismisses · Ctrl+C cancels or exits",
-			"/mouse off", shellReference))
+			"/permissions", shellReference))
 	case "/model":
 		m.add("Model", available(m.settings.Model))
 	case "/tools":
@@ -911,6 +926,8 @@ func (m *model) slash(command string) tea.Cmd {
 			}
 			m.add("Tools", strings.Join(lines, "\n"))
 		}
+	case "/permissions":
+		m.showPermissions()
 	case "/status":
 		status := m.status() + "\nProvider: " + available(m.settings.Provider)
 		if m.startupErr != nil {

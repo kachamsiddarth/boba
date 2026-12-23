@@ -48,7 +48,7 @@ func TestPromptRecallPreservesMultilineDraftAndCursor(t *testing.T) {
 	}
 }
 
-func TestWrappedEditorUsesHistoryOnlyAtVisualBoundaries(t *testing.T) {
+func TestWrappedEditorSeparatesEditingAndHistory(t *testing.T) {
 	m := newModel(t.Context(), nil, Settings{}, NewApproval(time.Second), nil)
 	m.Update(tea.WindowSizeMsg{Width: 18, Height: 14})
 	m.rememberPrompt("previous")
@@ -60,7 +60,7 @@ func TestWrappedEditorUsesHistoryOnlyAtVisualBoundaries(t *testing.T) {
 	m.insert(draft)
 	_, row := m.inputLayout()
 	for row > 0 {
-		m.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+		m.Update(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModAlt})
 		_, next := m.inputLayout()
 		if string(m.input) != draft || next != row-1 {
 			t.Fatal("Up recalled history before reaching the first visual line")
@@ -70,7 +70,7 @@ func TestWrappedEditorUsesHistoryOnlyAtVisualBoundaries(t *testing.T) {
 	caret := m.cursor
 	m.Update(tea.KeyPressMsg{Code: tea.KeyUp})
 	if string(m.input) != "previous" {
-		t.Fatal("Up on the first visual line did not recall history")
+		t.Fatal("Up did not recall history")
 	}
 	m.Update(tea.KeyPressMsg{Code: 'n', Mod: tea.ModCtrl})
 	if string(m.input) != draft || m.cursor != caret {
@@ -239,7 +239,7 @@ func TestMidnightRosePaintsUniformRowsAfterNestedStyleResets(t *testing.T) {
 	}
 }
 
-func TestMidnightRoseToolOutputIsBoundedAndRedacted(t *testing.T) {
+func TestToolOutputIsScrollableAndRedacted(t *testing.T) {
 	m := newModel(t.Context(), nil, Settings{ExportProviderCredential: "fixture-provider-secret"}, NewApproval(time.Second), nil)
 	m.toolCommand = "go test ./calc"
 	for _, message := range []llm.Message{
@@ -252,13 +252,13 @@ func TestMidnightRoseToolOutputIsBoundedAndRedacted(t *testing.T) {
 	}
 	body := ansi.Strip(strings.Join(m.conversation.rows, "\n"))
 	for _, want := range []string{"Tests passed · exit 0", "Tests failed · exit 1", "Path     calc", "Canceled",
-		"approval was not granted", "Target   ./calc", "─ stdout ─", "─ stderr ─", "[REDACTED]", "[display shortened]"} {
+		"approval was not granted", "Target   ./calc", "─ stdout ─", "─ stderr ─", "[REDACTED]"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("tool rendering omitted %q", want)
 		}
 	}
-	if strings.Contains(body, "fixture-provider-secret") || strings.Contains(body, strings.Repeat("x", 801)) {
-		t.Fatal("tool rendering exceeded its preview or emitted a credential")
+	if strings.Contains(body, "fixture-provider-secret") || strings.Count(body, "x") < 4000 || strings.Contains(body, "[display shortened]") {
+		t.Fatal("tool rendering lost output or emitted a credential")
 	}
 }
 

@@ -26,7 +26,7 @@ func (m *model) permissionPanel() ([]string, bool) {
 	if m.settings.ASCII {
 		edge, diamond = "|", "*"
 	}
-	lines := []string{yellow.Bold(true).Render("Permission required")}
+	lines := []string{yellow.Bold(true).Render("Permission required · Boba wants to execute")}
 	add := func(text string, style lipgloss.Style) {
 		for _, row := range strings.Split(ansi.Wrap(text, width, ""), "\n") {
 			lines = append(lines, rose.Render(edge)+" "+style.Render(row))
@@ -50,6 +50,13 @@ func (m *model) permissionPanel() ([]string, bool) {
 			style = yellow
 		}
 		add(detail.Value, style)
+	}
+	for i, choice := range []string{"1. Allow once", "2. Deny"} {
+		if m.approvalChoice == i {
+			lines = append(lines, rose.Bold(true).Render("› "+choice))
+		} else {
+			lines = append(lines, muted.Render("  "+choice))
+		}
 	}
 	return lines, true
 }

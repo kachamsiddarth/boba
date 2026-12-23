@@ -65,7 +65,7 @@ func (m *model) runRadar(command string) tea.Cmd {
 	switch action {
 	case "capsules", "capsule":
 		return m.runCapsule(args)
-	case "events", "findings", "finding", "resolve", "dismiss-finding", "monitor":
+	case "events", "trace", "findings", "finding", "resolve", "dismiss-finding", "monitor":
 		if action == "monitor" {
 			args = args[1:]
 		} else if action == "dismiss-finding" {
@@ -239,7 +239,7 @@ func (m *model) runRadarEvents(args []string) tea.Cmd {
 	}
 	// Restrict the shared command surface to local event/monitor operations.
 	switch args[0] {
-	case "repos", "start", "stop", "status", "health", "pause", "resume", "git-on", "git-off", "execution-on", "execution-off", "events", "findings", "finding", "resolve", "dismiss":
+	case "repos", "start", "stop", "status", "health", "pause", "resume", "git-on", "git-off", "execution-on", "execution-off", "events", "trace", "findings", "finding", "resolve", "dismiss":
 	default:
 		m.showRadarHelp()
 		return nil

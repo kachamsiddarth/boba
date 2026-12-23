@@ -145,6 +145,23 @@ The main turn's cancellation and deadline apply to all its children. A
 child failure leaves its siblings running. Concurrent children share the
 workspace, so edits to the same files can conflict.
 
+The TUI displays MOM and child activity when dispatch or agent tracing is
+enabled. Set both `radar.events_enabled: true` and
+`radar.agent_traces_enabled: true` to save bounded traces in the existing
+local Radar event database. A trace records IDs, lifecycle
+states, durations, and request and tool counts. It excludes prompts, tool
+arguments, tool output, and credentials.
+
+```powershell
+boba --config configs/boba.yaml radar trace latest
+boba --config configs/boba.yaml radar trace EXECUTION_ID
+```
+
+Use an ID from the TUI or trace output to look up a whole turn or one child.
+Pass the last event row ID as a second argument to read the next page.
+Boba saves trace events when a run segment returns. Availability problems
+with the trace store leave the agent result intact.
+
 See the commented profiles in [the example YAML](configs/boba.example.yaml).
 
 The `llm` section is optional for help and version. `run` requires a valid
@@ -286,19 +303,22 @@ startup warning, check the `llm` section and the key named by
 `llm.api_key_env`.
 
 Press Enter to send and Shift+Enter to add a line. Ctrl+J or Alt+Enter also
-insert a newline. Up and Down move within a wrapped or multiline input
-before recalling prompts at the edge. Ctrl+P and Ctrl+N recall directly.
+insert a newline. Up and Down recall prompts and restore the unsent draft.
+Alt+Up and Alt+Down move within multiline input. Ctrl+P and Ctrl+N also recall prompts.
 Down restores the unsent draft when you reach the newest position.
 Ctrl+R searches previous prompts. Enter loads a match into the editor,
 and Esc returns to the draft. Page Up and Page Down scroll the conversation.
 Ctrl+End jumps to the latest message.
 
-Drag across visible text to use your terminal's native selection. In the
-VS Code integrated terminal on Windows, Ctrl+C copies an active selection.
-`/mouse` toggles wheel and scrollbar interaction. Use `/mouse on` or
-`/mouse off` to set it explicitly. Turning it off restores
-plain mouse selection. The alternate screen shows one viewport at a time.
-Use the keyboard to bring older content into view before selecting it.
+Use `/permissions` to inspect the effective policy for registered tools.
+Approval prompts appear automatically. Use Up/Down to select Allow once or Deny,
+Enter to confirm, or Esc to deny. Deny is selected initially. Tool results are
+formatted automatically and can be read in the conversation viewport.
+
+Scroll the conversation with the mouse wheel or a two-finger trackpad gesture.
+For native text selection, hold Shift while dragging in Windows Terminal, or
+Alt while dragging in the VS Code integrated terminal on Windows. Then copy
+with your terminal's usual shortcut.
 Set `BOBA_TUI_ASCII=1` if your terminal font needs ASCII cup and spinner
 glyphs.
 
@@ -318,12 +338,13 @@ fraction and a labeled 18-place approximation.
 
 ## Sessions
 
-In the TUI, type `/export` to save the current conversation's completed turns
-to `<workspace>/.boba/exports/`. The TXT file includes prompts, responses,
-tool calls, and tool results, including messages outside the viewport. Exports
-redact the configured provider key and recognize common credential formats.
-Review the file before sharing it. Boba can only export the history retained
-in the current TUI, and a failed or interrupted turn has no completed record.
+In the TUI, type `/export` to save the current conversation to
+`<workspace>/.boba/exports/`. Completed turns include their prompts, replies,
+tool calls, and results. A separate section contains retained TUI activity,
+including failed, paused, or interrupted turns, even when no turn completed.
+You can also export a snapshot while a turn is running. Exports redact the
+configured provider key and recognize common credential formats. Review the
+file before sharing it. Boba can only export content retained by the current TUI.
 
 Ordinary `run` commands are ephemeral. Create and resume a named session
 explicitly. From PowerShell:

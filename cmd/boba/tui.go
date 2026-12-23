@@ -74,6 +74,7 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 			}
 			settings := tui.Settings{Workspace: workspace, LogLevel: cfg.Logging.Level, ContextEnabled: cfg.Context != nil, OpenBrowser: openBrowser}
 			settings.ASCII = getenv("BOBA_TUI_ASCII") == "1"
+			settings.AgentTrace = cfg.Radar.AgentTracesEnabled || (cfg.Agents != nil && cfg.Agents.Dispatch != nil)
 			settings.RadarContextBytes = radarContextBytes
 			if cfg.Radar.EventsEnabled {
 				file := *configPath

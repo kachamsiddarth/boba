@@ -13,7 +13,7 @@ import (
 
 const divider = "============================================================\n"
 
-func format(ctx context.Context, out io.Writer, meta Metadata, now time.Time, history []llm.Message, redact redactor) error {
+func format(ctx context.Context, out io.Writer, meta Metadata, now time.Time, history []llm.Message, activity []Activity, redact redactor) error {
 	text := func(value string) string { return printable(redact.text(value)) }
 	line := func(value string) string { return strings.ReplaceAll(text(value), "\n", " ") }
 	if _, err := fmt.Fprintf(out, "%sBOBA — CONVERSATION EXPORT\n%s\nExported At: %s\nModel: %s\nWorkspace: %s\nTotal Messages: %d\n\n%s",
@@ -63,6 +63,19 @@ func format(ctx context.Context, out io.Writer, meta Metadata, now time.Time, hi
 				}
 			}
 			if _, err := fmt.Fprintf(out, "\n[ASSISTANT TOOL CALL]\nTool: %s\nCall ID: %s\nArguments:\n%s\n", line(call.Name), line(call.ID), args); err != nil {
+				return err
+			}
+		}
+	}
+	if len(activity) != 0 {
+		if _, err := io.WriteString(out, "\n"+divider+"ADDITIONAL TUI ACTIVITY (INCLUDING INCOMPLETE TURNS)\n"+divider); err != nil {
+			return err
+		}
+		for _, entry := range activity {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(out, "\n[%s]\n%s\n", line(entry.Label), text(entry.Text)); err != nil {
 				return err
 			}
 		}

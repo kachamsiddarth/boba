@@ -106,7 +106,7 @@ func isSlashCommand(value string) bool {
 
 func (m *model) suggestions() []string {
 	query := strings.ToLower(string(m.input))
-	if m.customScreen != nil || m.pending != nil || m.promptSearch != nil || m.browsing || m.hideSuggestions || !strings.HasPrefix(query, "/") || strings.ContainsAny(query, " \n") {
+	if m.customScreen != nil || m.pending != nil || m.promptSearch != nil || m.hideSuggestions || !strings.HasPrefix(query, "/") || strings.ContainsAny(query, " \n") {
 		return nil
 	}
 	var matches []string
@@ -219,9 +219,7 @@ func (m *model) editorRows() []string {
 	width := max(2, m.contentWidth()-2)
 	if len(m.input) == 0 {
 		prompt := "Ask Boba anything…"
-		if m.browsing {
-			prompt = "Tab to return to input"
-		} else if m.promptSearch != nil {
+		if m.promptSearch != nil {
 			prompt = "Search previous prompts…"
 		}
 		return []string{rose.Render("› ") + ansi.Truncate(prompt, width, "…")}
@@ -233,7 +231,7 @@ func (m *model) editorRows() []string {
 	for i := start; i < min(len(rows), start+limit); i++ {
 		row := rows[i]
 		body := string(m.input[row.start:row.end])
-		if i == caretRow && !m.browsing {
+		if i == caretRow {
 			if m.cursor < row.end {
 				body = string(m.input[row.start:m.cursor]) + cursor.Render(string(m.input[m.cursor])) + string(m.input[m.cursor+1:row.end])
 			} else if lipgloss.Width(body) < width {

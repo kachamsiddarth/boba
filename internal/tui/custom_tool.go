@@ -65,7 +65,6 @@ func (m *model) openCustomTools() {
 	}
 	m.customScreen = &customToolScreen{stage: "menu", choices: slices.Clone(customActions), draft: slices.Clone(m.input), cursor: m.cursor}
 	m.input, m.cursor = nil, 0
-	m.browsing = false
 }
 
 func (m *model) closeCustomTools() {

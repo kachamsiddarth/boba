@@ -73,6 +73,23 @@ func (s *Store) action(ctx context.Context, cfg config.Radar, args []string) (st
 			return "", err
 		}
 		return format(page)
+	case "trace":
+		if len(args) < 2 || len(args) > 3 {
+			return "", errors.New("usage: radar trace <execution-id|latest> [after-id]")
+		}
+		var after int64
+		if len(args) == 3 {
+			var err error
+			after, err = strconv.ParseInt(args[2], 10, 64)
+			if err != nil || after < 1 {
+				return "", errors.New("invalid trace cursor")
+			}
+		}
+		page, err := s.Trace(ctx, args[1], after, 50)
+		if err != nil {
+			return "", err
+		}
+		return format(page)
 	case "findings":
 		if len(args) > 3 {
 			break
