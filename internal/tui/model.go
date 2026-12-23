@@ -17,6 +17,7 @@ import (
 	"boba/internal/contextusage"
 	"boba/internal/customtools"
 	"boba/internal/llm"
+	"boba/internal/mcpclient"
 	"boba/internal/permissions"
 	"boba/internal/radar/events"
 	"boba/internal/skills"
@@ -38,6 +39,7 @@ type Settings struct {
 	ASCII                                              bool
 	AgentTrace                                         bool
 	SkillActivity                                      bool
+	MCPActivity                                        bool
 	ContextWindowTokens, ContextBudget, ContextReserve int
 	OpenBrowser                                        func(context.Context, string) error
 	OpenRadar                                          func(context.Context) (Radar, error)
@@ -171,6 +173,14 @@ func newModel(ctx context.Context, runtime Runtime, settings Settings, approval 
 	if startupErr != nil {
 		m.add("Warning", startupErr.Error())
 	}
+	if reporter, ok := runtime.(interface{ MCPStatuses() []mcpclient.Status }); ok {
+		for _, status := range reporter.MCPStatuses() {
+			if status.Enabled {
+				m.add("MCP · "+status.Name, fmt.Sprintf("%s · %d tools · %d resources · %d prompts",
+					strings.ReplaceAll(status.State, "_", " "), len(status.Tools), len(status.Resources), len(status.Prompts)))
+			}
+		}
+	}
 	return m
 }
 
@@ -272,9 +282,9 @@ func (m *model) runTurn(run func(context.Context) (llm.Response, []llm.Message, 
 	m.worker.Go(func() {
 		defer cancel()
 		ctx := contextusage.WithObserver(ctx, m.contextFeed.record)
-		if m.settings.AgentTrace || m.settings.SkillActivity {
+		if m.settings.AgentTrace || m.settings.SkillActivity || m.settings.MCPActivity {
 			ctx = app.WithAgentTraceObserver(ctx, func(event events.TimedTrace) {
-				if !m.settings.AgentTrace && !strings.HasPrefix(event.Trace.Stage, "skill_") {
+				if !m.settings.AgentTrace && !strings.HasPrefix(event.Trace.Stage, "skill_") && !strings.HasPrefix(event.Trace.Stage, "mcp_") {
 					return
 				}
 				select {

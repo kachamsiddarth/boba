@@ -438,6 +438,13 @@ Use `boba --config configs/boba.yaml skills list`, `skills show <name>`, or
 [Agent Skills guide](docs/AGENT_SKILLS.md) for permissions, child scopes,
 and example packages.
 
+# MCP servers
+
+Connect trusted STDIO or Streamable HTTP servers through Boba's YAML.
+Use `boba mcp list` to inspect configuration and `boba mcp tools SERVER`
+to discover exact tool names. Grant tools individually before using them
+in a conversation. See the [MCP setup guide](docs/MCP.md).
+
 # Custom tools
 
 Boba supports local custom tools through its Go SDK and MCP host. Follow the

@@ -22,6 +22,8 @@ type AgentTrace struct {
 	Role              string `json:"role"`
 	Stage             string `json:"stage"`
 	SkillName         string `json:"skill_name,omitempty"`
+	MCPServer         string `json:"mcp_server,omitempty"`
+	MCPTool           string `json:"mcp_tool,omitempty"`
 	Assignment        int    `json:"assignment,omitempty"`
 	ProviderRequests  int    `json:"provider_requests,omitempty"`
 	ProviderLimit     int    `json:"provider_limit,omitempty"`
@@ -51,6 +53,10 @@ func validTrace(t AgentTrace) bool {
 		return false
 	}
 	switch t.Stage {
+	case "mcp_connecting", "mcp_connected", "mcp_connection_failed", "mcp_discovering", "mcp_discovered", "mcp_discovery_failed", "mcp_shutdown":
+		return permissions.ValidToolName(t.MCPServer) && t.MCPTool == ""
+	case "mcp_invoked", "mcp_completed", "mcp_failed":
+		return permissions.ValidToolName(t.MCPServer) && permissions.ValidToolName(t.MCPTool)
 	case "skill_loaded", "skill_resource_read":
 		return t.SkillName == "" || permissions.ValidToolName(t.SkillName)
 	case "skill_load_failed":

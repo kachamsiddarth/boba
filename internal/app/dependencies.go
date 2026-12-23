@@ -20,6 +20,7 @@ import (
 	"boba/internal/integrations/github"
 	"boba/internal/llm"
 	"boba/internal/llm/adapters/openai_compatible"
+	"boba/internal/mcpclient"
 	"boba/internal/permissions"
 	"boba/internal/radar/events"
 	"boba/internal/radar/sidecar"
@@ -54,6 +55,7 @@ type Application struct {
 	children          map[string]config.ResolvedAgent
 	dispatch          config.DispatchLimits
 	skillRoots        []string
+	mcpConfig         config.MCP
 }
 
 type Option func(*Application)
@@ -162,6 +164,7 @@ func New(cfg config.Config, logOutput io.Writer, options ...Option) (*Applicatio
 	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: codingApprovalPolicy{effectivePolicy}, selector: selector, githubConfig: cfg.Integrations.GitHub, customStore: store, radarEvents: cfg.Radar, orchestrator: orchestrator, children: children, dispatch: dispatch}
 	a.codingEnabled = cfg.Workspace.Filesystem.Enabled && codingToolsEnabled(rules)
 	a.skillRoots = skillRoots
+	a.mcpConfig = cfg.MCP
 	if active := a.OrchestratorLLM(cfg.LLM); active != nil {
 		a.radarCapture.ProviderKeyEnv = active.APIKeyEnv
 	}
@@ -193,6 +196,10 @@ func (a *Application) OrchestratorLLM(legacy *config.LLM) *config.LLM {
 // BuildRunService composes the existing main agent and its workspace resources.
 // Version/help never call this method and therefore never read API credentials.
 func (a *Application) BuildRunService(cfg *config.LLM, getenv func(string) string, httpClient *http.Client, approval permissions.ApprovalHandler) (*RunService, error) {
+	return a.BuildRunServiceContext(context.Background(), cfg, getenv, httpClient, approval)
+}
+
+func (a *Application) BuildRunServiceContext(ctx context.Context, cfg *config.LLM, getenv func(string) string, httpClient *http.Client, approval permissions.ApprovalHandler) (*RunService, error) {
 	cfg = a.OrchestratorLLM(cfg)
 	provider, apiKey, err := a.buildProvider(cfg, getenv, httpClient)
 	if err != nil {
@@ -200,6 +207,13 @@ func (a *Application) BuildRunService(cfg *config.LLM, getenv func(string) strin
 	}
 	service, err := a.newWorkspaceRunService(provider, cfg.Model, approval, apiKey)
 	if err == nil {
+		if a.mcpConfig.Enabled {
+			service.mcp = mcpclient.Open(ctx, a.mcpConfig, getenv, service.registry, apiKey)
+			if ctx.Err() != nil {
+				_ = service.Close()
+				return nil, ctx.Err()
+			}
+		}
 		if a.radarEvents.EventsEnabled {
 			service.radarCapture.ProviderKey = apiKey
 		}

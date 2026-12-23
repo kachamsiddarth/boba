@@ -179,6 +179,21 @@ agents:
 #   directories:
 #     - examples/skills
 
+# Enable only servers you trust. A STDIO entry starts a local executable.
+# mcp:
+#   enabled: true
+#   startup_timeout: 10s
+#   request_timeout: 30s
+#   servers:
+#     local:
+#       transport: stdio
+#       command: 'D:/mcp/file-inspector.exe'
+#     hosted:
+#       enabled: false
+#       transport: streamable_http
+#       url: https://mcp.example.com/mcp
+#       bearer_token_env: BOBA_MCP_SERVICE_TOKEN
+
 workspace:
   root: ..
   filesystem:
@@ -194,6 +209,8 @@ permissions:
   default: deny
 
   tools:
+    # Grant exact MCP tool names as shown by boba mcp tools SERVER.
+    # mcp_local__get_project_structure: require_approval
     # Enable these exact names when skills are enabled with an explicit policy.
     # load_skill: allow
     # read_skill_resource: allow

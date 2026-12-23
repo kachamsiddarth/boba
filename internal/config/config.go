@@ -27,6 +27,7 @@ type Config struct {
 	Integrations     Integrations        `yaml:"-"`
 	Radar            Radar               `yaml:"radar,omitempty"`
 	Skills           Skills              `yaml:"skills,omitempty"`
+	MCP              MCP                 `yaml:"mcp,omitempty"`
 }
 
 // Workspace controls explicit access to local project data.
@@ -212,6 +213,9 @@ func Load(path string, getenv func(string) string, logLevel string) (Config, err
 }
 
 func (c Config) Validate() error {
+	if err := c.MCP.Validate(); err != nil {
+		return err
+	}
 	if err := c.Skills.validate(); err != nil {
 		return err
 	}

@@ -64,7 +64,7 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 				return fmt.Errorf("initialize TUI application: %w", err)
 			}
 			approval := tui.NewApproval(approvalTimeout)
-			service, startupErr := application.BuildRunService(cfg.LLM, getenv, nil, approval)
+			service, startupErr := application.BuildRunServiceContext(cmd.Context(), cfg.LLM, getenv, nil, approval)
 			if service != nil {
 				defer service.Close()
 			}
@@ -76,6 +76,7 @@ func newTUICommand(configPath, logLevel *string, lookup func(string) (string, bo
 			settings.ASCII = getenv("BOBA_TUI_ASCII") == "1"
 			settings.AgentTrace = cfg.Radar.AgentTracesEnabled || (cfg.Agents != nil && cfg.Agents.Dispatch != nil)
 			settings.SkillActivity = cfg.Skills.Enabled
+			settings.MCPActivity = cfg.MCP.Enabled
 			settings.RadarContextBytes = radarContextBytes
 			if cfg.Radar.EventsEnabled {
 				file := *configPath
