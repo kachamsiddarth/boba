@@ -23,6 +23,7 @@ import (
 	"boba/internal/permissions"
 	"boba/internal/radar/events"
 	"boba/internal/radar/sidecar"
+	"boba/internal/skills"
 	"boba/internal/tools"
 	"boba/internal/tools/calculator"
 	"boba/internal/tools/filesystem"
@@ -52,6 +53,7 @@ type Application struct {
 	orchestrator      *config.ResolvedAgent
 	children          map[string]config.ResolvedAgent
 	dispatch          config.DispatchLimits
+	skillRoots        []string
 }
 
 type Option func(*Application)
@@ -97,6 +99,10 @@ func New(cfg config.Config, logOutput io.Writer, options ...Option) (*Applicatio
 		rules.Tools["github_list_repositories"] = permissions.RequireApproval
 		rules.Tools["github_list_issues"] = permissions.RequireApproval
 		rules.Tools["github_list_pull_requests"] = permissions.RequireApproval
+	}
+	if cfg.Skills.Enabled && cfg.Permissions == nil {
+		rules.Tools[skills.LoadTool] = permissions.Allow
+		rules.Tools[skills.ResourceTool] = permissions.Allow
 	}
 	policy, err := permissions.NewPolicy(rules)
 	if err != nil {
@@ -149,8 +155,13 @@ func New(cfg config.Config, logOutput io.Writer, options ...Option) (*Applicatio
 	if err != nil {
 		return nil, err
 	}
+	skillRoots, err := cfg.SkillRoots()
+	if err != nil {
+		return nil, err
+	}
 	a := &Application{logger: logger, workspace: cfg.Workspace, root: root, policy: codingApprovalPolicy{effectivePolicy}, selector: selector, githubConfig: cfg.Integrations.GitHub, customStore: store, radarEvents: cfg.Radar, orchestrator: orchestrator, children: children, dispatch: dispatch}
 	a.codingEnabled = cfg.Workspace.Filesystem.Enabled && codingToolsEnabled(rules)
+	a.skillRoots = skillRoots
 	if active := a.OrchestratorLLM(cfg.LLM); active != nil {
 		a.radarCapture.ProviderKeyEnv = active.APIKeyEnv
 	}
@@ -232,6 +243,22 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 	if err != nil {
 		return nil, err
 	}
+	catalog, err := skills.Discover(context.Background(), a.skillRoots)
+	if err != nil {
+		return nil, err
+	}
+	if len(catalog.Diagnostics()) != 0 {
+		a.logger.Warn("some skill packages could not be discovered; use boba skills validate", "problems", len(catalog.Diagnostics()))
+	}
+	if len(catalog.Entries()) != 0 {
+		scope := skillScope{catalog: catalog, agentID: "orchestrator"}
+		if a.orchestrator != nil {
+			scope.catalog = catalog.Restrict(a.orchestrator.AllowedSkills)
+		}
+		if err := registry.RegisterBatch([]tools.Tool{skillTool{scope: scope, providerKey: key}, skillTool{scope: scope, resource: true, providerKey: key}}); err != nil {
+			return nil, err
+		}
+	}
 	manager, err := a.startIntegrations(registry)
 	if err != nil {
 		return nil, err
@@ -269,6 +296,11 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 			policy = restrictAgentTools(policy, profile.AllowedTools)
 		}
 	}
+	momCatalog := catalog
+	if a.orchestrator != nil {
+		momCatalog = catalog.Restrict(a.orchestrator.AllowedSkills)
+	}
+	instructions = withSkillCatalog(context.Background(), instructions, momCatalog, registry, policy, key)
 	if requestLimit != 0 {
 		options = append(options, agent.WithProviderRequestLimit(requestLimit))
 	}
@@ -298,6 +330,7 @@ func (a *Application) newWorkspaceRunService(provider llm.Provider, model string
 	}
 	service.integrations = manager
 	service.application = a
+	service.skills = catalog
 	service.githubTools = integrationToolNames(registry)
 	service.custom = custom
 	service.customStore = a.customStore

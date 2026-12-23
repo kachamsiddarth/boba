@@ -148,6 +148,9 @@ func (s *RunService) executeChild(ctx context.Context, id string, task ChildTask
 	if prompt := strings.TrimSpace(profile.SystemPrompt); prompt != "" {
 		instructions += "\n\n" + prompt
 	}
+	scope := skillScope{catalog: s.skills.Restrict(profile.AllowedSkills), agentID: id}
+	ctx = context.WithValue(ctx, skillScopeKey{}, scope)
+	instructions = withSkillCatalog(ctx, instructions, scope.catalog, registry, policy, key)
 	options := []agent.Option{agent.WithContextSelector(a.selector), agent.WithSystemInstruction(instructions)}
 	if profile.MaxProviderRequests != 0 {
 		options = append(options, agent.WithProviderRequestLimit(profile.MaxProviderRequests))

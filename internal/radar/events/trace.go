@@ -21,6 +21,7 @@ type AgentTrace struct {
 	AgentID           string `json:"agent_id"`
 	Role              string `json:"role"`
 	Stage             string `json:"stage"`
+	SkillName         string `json:"skill_name,omitempty"`
 	Assignment        int    `json:"assignment,omitempty"`
 	ProviderRequests  int    `json:"provider_requests,omitempty"`
 	ProviderLimit     int    `json:"provider_limit,omitempty"`
@@ -50,6 +51,10 @@ func validTrace(t AgentTrace) bool {
 		return false
 	}
 	switch t.Stage {
+	case "skill_loaded", "skill_resource_read":
+		return t.SkillName == "" || permissions.ValidToolName(t.SkillName)
+	case "skill_load_failed":
+		return t.SkillName == ""
 	case "started", "resumed", "completed", "failed", "cancelled", "deadline_exceeded", "paused",
 		"delegation_requested", "delegation_rejected", "assignment_admitted", "assignment_rejected", "batch_completed", "results_returned":
 		return true

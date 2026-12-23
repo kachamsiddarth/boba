@@ -19,6 +19,7 @@ import (
 	"boba/internal/llm"
 	"boba/internal/permissions"
 	"boba/internal/radar/events"
+	"boba/internal/skills"
 	"boba/internal/tools"
 
 	tea "charm.land/bubbletea/v2"
@@ -36,6 +37,7 @@ type Settings struct {
 	ContextEnabled                                     bool
 	ASCII                                              bool
 	AgentTrace                                         bool
+	SkillActivity                                      bool
 	ContextWindowTokens, ContextBudget, ContextReserve int
 	OpenBrowser                                        func(context.Context, string) error
 	OpenRadar                                          func(context.Context) (Radar, error)
@@ -270,8 +272,11 @@ func (m *model) runTurn(run func(context.Context) (llm.Response, []llm.Message, 
 	m.worker.Go(func() {
 		defer cancel()
 		ctx := contextusage.WithObserver(ctx, m.contextFeed.record)
-		if m.settings.AgentTrace {
+		if m.settings.AgentTrace || m.settings.SkillActivity {
 			ctx = app.WithAgentTraceObserver(ctx, func(event events.TimedTrace) {
+				if !m.settings.AgentTrace && !strings.HasPrefix(event.Trace.Stage, "skill_") {
+					return
+				}
 				select {
 				case m.approval.events <- agentTraceNotice(event.Trace):
 				default:
@@ -483,6 +488,15 @@ func (m *model) update(event tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) addToolResult(message llm.Message) {
+	if message.ToolName == skills.LoadTool || message.ToolName == skills.ResourceTool {
+		// Detailed content belongs to the agent continuation, never the transcript.
+		if strings.HasPrefix(message.Content, "Tool error: ") {
+			m.add("Tool error", message.ToolName+" · "+events.NewCapsuleDisplay("", m.settings.ExportProviderCredential).Text(message.Content))
+		} else if strings.HasPrefix(message.Content, "Skill unavailable: ") {
+			m.add("Skill", events.NewCapsuleDisplay("", m.settings.ExportProviderCredential).Text(message.Content))
+		}
+		return
+	}
 	display := events.NewCapsuleDisplay("", m.settings.ExportProviderCredential)
 	message.ToolName = singleLine(display.Text(message.ToolName))
 	output := cleanText(display.Text(message.Content))

@@ -33,6 +33,7 @@ func newRootCommand(out, errOut io.Writer, lookup func(string) (string, bool)) *
 	root.AddCommand(newSessionsCommand(&configPath, &logLevel, lookup))
 	root.AddCommand(newIntegrationsCommand(&configPath, &logLevel, lookup))
 	root.AddCommand(newToolsCommand(&configPath, &logLevel, lookup))
+	root.AddCommand(newSkillsCommand(&configPath))
 	root.AddCommand(newRadarEventCommand(&configPath))
 	root.AddCommand(&cobra.Command{
 		Use:   "version",

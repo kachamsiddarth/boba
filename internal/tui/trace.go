@@ -11,6 +11,23 @@ import (
 type agentTraceNotice events.AgentTrace
 
 func (m *model) showAgentTrace(event events.AgentTrace) {
+	if strings.HasPrefix(event.Stage, "skill_") {
+		actor := "MOM"
+		if event.Role == "child" {
+			actor = singleLine(event.AgentID)
+		}
+		switch event.Stage {
+		case "skill_loaded":
+			m.add("Skill", strings.TrimSpace(actor+" loaded skill "+singleLine(event.SkillName)))
+		case "skill_resource_read":
+			m.add("Skill", strings.TrimSpace(actor+" read a resource for "+singleLine(event.SkillName)))
+		case "skill_load_failed":
+			if event.Role == "child" {
+				m.add("Skill", actor+" could not read the skill or resource. Check the package with boba skills validate.")
+			}
+		}
+		return
+	}
 	stage := strings.ReplaceAll(event.Stage, "_", " ")
 	if event.Role == "mom" {
 		switch event.Stage {
