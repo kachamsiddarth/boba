@@ -169,7 +169,7 @@ func (m *model) inputLineBounds() (start, end int) {
 type inputRow struct{ start, end int }
 
 func (m *model) inputLayout() ([]inputRow, int) {
-	width := max(2, m.contentWidth()-2)
+	width := m.editorTextWidth()
 	start, cells := 0, 0
 	var rows []inputRow
 	for i, r := range m.input {
@@ -216,7 +216,7 @@ func (m *model) moveInputLine(delta int) bool {
 }
 
 func (m *model) editorRows() []string {
-	width := max(2, m.contentWidth()-2)
+	width := m.editorTextWidth()
 	if len(m.input) == 0 {
 		prompt := "Ask Boba anything…"
 		if m.promptSearch != nil {

@@ -717,10 +717,17 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 	case "ctrl+l":
 		return tea.ClearScreen
 	case "tab":
-		if command := m.suggestedCommand(); command != "" && command != string(m.input) {
+		command := m.suggestedCommand()
+		if command == "" {
+			if matches := m.suggestions(); len(matches) > 0 {
+				command = matches[0]
+			}
+		}
+		if command != "" {
 			m.input = []rune(command)
 			m.cursor = len(m.input)
 			m.resetSelection()
+			m.hideSuggestions = true
 		}
 	case "esc":
 		if m.githubCancel != nil {
@@ -737,7 +744,7 @@ func (m *model) key(key tea.KeyPressMsg) (cmd tea.Cmd) {
 		if suggestions := m.suggestions(); len(suggestions) > 0 {
 			if !m.commandSelected {
 				m.commandSelected = true
-				m.commandIndex = 0
+				m.commandIndex = 1 % len(suggestions)
 				if delta < 0 {
 					m.commandIndex = len(suggestions) - 1
 				}

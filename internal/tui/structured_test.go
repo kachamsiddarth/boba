@@ -58,7 +58,8 @@ func (permissionViewRuntime) ToolAvailability() ([]tools.ToolAvailability, error
 func TestPermissionsViewAndApprovalChoices(t *testing.T) {
 	m := newModel(t.Context(), permissionViewRuntime{}, Settings{}, NewApproval(time.Second), nil)
 	m.slash("/permissions")
-	view := ansi.Strip(m.View().Content)
+	// The taller branding may leave some policy groups below the viewport.
+	view := ansi.Strip(strings.Join(m.conversation.rows, "\n"))
 	for _, want := range []string{"WORKSPACE READ", "ALLOW · read_file", "ASK · run_tests", "DENY · other"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("missing %q", want)
