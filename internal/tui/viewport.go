@@ -18,6 +18,7 @@ type viewport struct {
 	starts             []int
 	top, height, width int
 	markdown           *glamour.TermRenderer
+	lastTool           bool
 }
 
 func (v *viewport) atBottom() bool { return v.top == max(0, len(v.rows)-v.height) }
@@ -44,6 +45,10 @@ func (v *viewport) dropFirst() {
 	n := v.starts[1]
 	clear(v.rows[:n])
 	v.rows, v.starts = v.rows[n:], v.starts[1:]
+	if strings.HasPrefix(ansi.Strip(v.rows[0]), "├") {
+		edge := textStyle.Foreground(lipgloss.Color("#806267"))
+		v.rows[0] = edge.Render("╭" + strings.Repeat("─", v.width-2) + "╮")
+	}
 	for i := range v.starts {
 		v.starts[i] -= n
 	}
@@ -94,6 +99,45 @@ func (m *model) reflow() {
 }
 
 func (v *viewport) append(item entry) {
+	if v.width < 10 {
+		v.appendContent(item)
+		v.lastTool = false
+		return
+	}
+	tool := item.label == "Tool" || item.label == "Tool result" || item.label == "Tool error" || item.label == "Tool interrupted"
+	border := "#806267"
+	switch item.label {
+	case "You":
+		border = "#72505E"
+	case "Boba":
+		border = "#8F6664"
+	}
+	edge := textStyle.Foreground(lipgloss.Color(border))
+	// Render the existing content at the available inner width.
+	content := viewport{width: v.width - 4, markdown: v.markdown}
+	content.appendContent(item)
+	join := tool && v.lastTool && len(v.rows) > 0
+	if join {
+		// Reuse the preceding bottom edge as an internal separator.
+		// Each entry keeps its own start for viewport navigation and eviction.
+		v.starts = append(v.starts, len(v.rows)-1)
+		v.rows[len(v.rows)-1] = edge.Render("├" + strings.Repeat("─", v.width-2) + "┤")
+	} else {
+		v.starts = append(v.starts, len(v.rows))
+		if len(v.rows) > 0 {
+			v.rows = append(v.rows, "")
+		}
+		v.rows = append(v.rows, edge.Render("╭"+strings.Repeat("─", v.width-2)+"╮"))
+	}
+	for _, row := range content.rows {
+		padding := max(0, content.width-lipgloss.Width(row))
+		v.rows = append(v.rows, edge.Render("│")+" "+row+strings.Repeat(" ", padding)+" "+edge.Render("│"))
+	}
+	v.rows = append(v.rows, edge.Render("╰"+strings.Repeat("─", v.width-2)+"╯"))
+	v.lastTool = tool
+}
+
+func (v *viewport) appendContent(item entry) {
 	v.starts = append(v.starts, len(v.rows))
 	if len(v.rows) > 0 {
 		v.rows = append(v.rows, "")
